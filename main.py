@@ -808,427 +808,6 @@ def parse_routing_excel_file(file_path):
             pass
 
 
-            wb = excel.Workbooks.Open(
-                os.path.abspath(file_path),
-                UpdateLinks=0,
-                ReadOnly=True,
-                IgnoreReadOnlyRecommended=True,
-            )
-            sheet_names = [s.Name for s in wb.Worksheets]
-            if not sheet_names:
-                return {"ok": False, "error": "Workbook contains no sheets."}
-
-            active_sheet = requested_sheet if (requested_sheet in sheet_names) else sheet_names[0]
-            ws = wb.Worksheets(active_sheet)
-            used = ws.UsedRange
-            if used is None:
-                return {"ok": False, "error": f"Worksheet '{active_sheet}' is empty."}
-
-            start_r = used.Row
-            start_c = used.Column
-            raw_matrix = used.Value
-            if raw_matrix is None:
-                return {"ok": False, "error": f"Worksheet '{active_sheet}' is empty."}
-            if not isinstance(raw_matrix, tuple):
-                raw_matrix = ((raw_matrix,),)
-            elif raw_matrix and not isinstance(raw_matrix[0], tuple):
-                raw_matrix = (raw_matrix,)
-
-            raw_rows = list(raw_matrix)
-            while raw_rows and all(v is None or str(v).strip() == "" for v in raw_rows[-1]):
-                raw_rows.pop()
-            if not raw_rows:
-                return {"ok": False, "error": f"Worksheet '{active_sheet}' is empty."}
-
-            # Fall back to fast openpyxl for large sheets (>250 rows) to prevent COM slowdown
-            if len(raw_rows) > 250:
-                return None
-
-            grid = [[_format_cell_val(v) for v in r] for r in raw_rows]
-            num_rows = len(grid)
-            num_cols = len(grid[0])
-
-            header_row_idx = -1
-            header_cols = []
-            for r in range(num_rows):
-                rse_idx = next((i for i, v in enumerate(grid[r]) if re.match(r"^(rse|region)$", v, re.I)), -1)
-                if rse_idx != -1 and sum(1 for v in grid[r] if v != "") >= 2:
-                    header_row_idx = r
-                    header_cols = [{"name": v, "idx": idx} for idx, v in enumerate(grid[r]) if v != ""]
-                    break
-
-            if header_row_idx == -1:
-                return {"ok": False, "error": "Could not find an 'RSE' or 'Region' header column in this sheet."}
-
-            active_col_indices = sorted({h["idx"] for h in header_cols})
-            style_grid = [[None] * num_cols for _ in range(num_rows)]
-            merge_master = {}
-            merge_covered = set()
-            seen_merge_addrs = set()
-            align_map = {-4131: "left", -4108: "center", -4152: "right"}
-
-            for r in range(header_row_idx, num_rows):
-                if all(grid[r][c] == "" for c in range(num_cols)):
-                    continue
-                excel_r = start_r + r
-                for c in active_col_indices:
-                    excel_c = start_c + c
-                    cell = ws.Cells(excel_r, excel_c)
-
-                    if cell.MergeCells:
-                        ma = cell.MergeArea
-                        addr = ma.Address
-                        if addr not in seen_merge_addrs:
-                            seen_merge_addrs.add(addr)
-                            top_r = ma.Row - start_r
-                            left_c = ma.Column - start_c
-                            rs = ma.Rows.Count
-                            cs = ma.Columns.Count
-                            if 0 <= top_r < num_rows and 0 <= left_c < num_cols:
-                                top_val = grid[top_r][left_c]
-                                if rs > 1 or cs > 1:
-                                    merge_master[f"{top_r}:{left_c}"] = {"rs": rs, "cs": cs}
-                                for rr in range(top_r, min(top_r + rs, num_rows)):
-                                    for cc in range(left_c, min(left_c + cs, num_cols)):
-                                        if not (rr == top_r and cc == left_c) and (rs > 1 or cs > 1):
-                                            merge_covered.add(f"{rr}:{cc}")
-                                        if grid[rr][cc] == "" and top_val != "":
-                                            grid[rr][cc] = top_val
-
-                    df = cell.DisplayFormat
-                    st = {}
-                    interior = df.Interior
-                    if interior.ColorIndex != -4142:
-                        bg_hex = _bgr_int_to_hex(interior.Color)
-                        if bg_hex:
-                            st["bg"] = bg_hex
-
-                    font = df.Font
-                    fg_hex = _bgr_int_to_hex(font.Color)
-                    if fg_hex:
-                        st["color"] = fg_hex
-                    if bool(font.Bold):
-                        st["bold"] = True
-                    if bool(font.Italic):
-                        st["italic"] = True
-
-                    h_align = align_map.get(df.HorizontalAlignment)
-                    if h_align:
-                        st["align"] = h_align
-
-                    if st:
-                        style_grid[r][c] = st
-
-            return _build_regions_from_grid(
-                grid, style_grid, merge_master, merge_covered,
-                header_row_idx, header_cols, sheet_names, active_sheet,
-                engine_used="Excel DisplayFormat",
-            )
-        except Exception:
-            return None
-        finally:
-            try:
-                if wb is not None:
-                    wb.Close(False)
-            except Exception:
-                pass
-            try:
-                if excel is not None:
-                    excel.Quit()
-            except Exception:
-                pass
-            pythoncom.CoUninitialize()
-
-
-# ==============================================================================
-# OPENPYXL FALLBACK PARSER
-# ==============================================================================
-def parse_excel_bytes_openpyxl(raw_bytes, requested_sheet=None):
-    """Parse an Excel workbook from bytes using openpyxl with trimmed bounds & style fidelity."""
-    if not HAS_OPENPYXL:
-        return {"ok": False, "error": "openpyxl is not installed."}
-
-    wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True)
-    sheet_names = list(wb.sheetnames)
-    if not sheet_names:
-        return {"ok": False, "error": "Workbook contains no sheets."}
-
-    active_sheet = requested_sheet if (requested_sheet in sheet_names) else sheet_names[0]
-    ws = wb[active_sheet]
-    theme_palette = extract_theme_palette(wb)
-    cf_entries = build_cf_lookup(ws, theme_palette)
-
-    max_r = min(ws.max_row or 0, 2500)
-    max_c = min(ws.max_column or 0, 35)
-    if max_r == 0 or max_c == 0:
-        return {"ok": False, "error": f"Worksheet '{active_sheet}' is empty."}
-
-    raw_grid = []
-    grid = []
-    last_non_empty_r = -1
-    last_non_empty_c = -1
-    for r_idx, row_tuple in enumerate(ws.iter_rows(min_row=1, max_row=max_r, min_col=1, max_col=max_c, values_only=True)):
-        row_vals = [_format_cell_val(v) for v in row_tuple]
-        raw_grid.append(row_tuple)
-        grid.append(row_vals)
-        for c_idx, sv in enumerate(row_vals):
-            if sv != "":
-                last_non_empty_r = r_idx
-                if c_idx > last_non_empty_c:
-                    last_non_empty_c = c_idx
-
-    if last_non_empty_r < 0 or last_non_empty_c < 0:
-        return {"ok": False, "error": f"Worksheet '{active_sheet}' is empty."}
-
-    num_r = last_non_empty_r + 1
-    num_c = last_non_empty_c + 1
-    grid = [row[:num_c] for row in grid[:num_r]]
-    raw_grid = [row[:num_c] for row in raw_grid[:num_r]]
-
-    style_grid = []
-    for r in range(num_r):
-        row_styles = []
-        row_has_data = any(grid[r])
-        for c in range(num_c):
-            if not row_has_data:
-                row_styles.append(None)
-                continue
-            cell = ws.cell(row=r + 1, column=c + 1)
-            row_styles.append(
-                extract_cell_style_openpyxl(cell, r + 1, c + 1, raw_grid[r][c], grid[r][c], theme_palette, cf_entries)
-            )
-        style_grid.append(row_styles)
-
-    merge_master = {}
-    merge_covered = set()
-    for rng in ws.merged_cells.ranges:
-        top_r = rng.min_row - 1
-        bot_r = min(rng.max_row - 1, num_r - 1)
-        left_c = rng.min_col - 1
-        right_c = min(rng.max_col - 1, num_c - 1)
-        if top_r < 0 or left_c < 0 or top_r >= num_r or left_c >= num_c:
-            continue
-        top_val = grid[top_r][left_c]
-        top_style = style_grid[top_r][left_c]
-        rs = (bot_r - top_r) + 1
-        cs = (right_c - left_c) + 1
-        if rs > 1 or cs > 1:
-            merge_master[f"{top_r}:{left_c}"] = {"rs": rs, "cs": cs}
-        for rr in range(top_r, bot_r + 1):
-            for cc in range(left_c, right_c + 1):
-                if not (rr == top_r and cc == left_c) and (rs > 1 or cs > 1):
-                    merge_covered.add(f"{rr}:{cc}")
-                if grid[rr][cc] == "" and top_val != "":
-                    grid[rr][cc] = top_val
-                if style_grid[rr][cc] is None and top_style is not None:
-                    style_grid[rr][cc] = dict(top_style)
-
-    header_row_idx = -1
-    header_cols = []
-    for r in range(len(grid)):
-        rse_idx = next((i for i, v in enumerate(grid[r]) if re.match(r"^(rse|region)$", v, re.I)), -1)
-        if rse_idx != -1 and sum(1 for v in grid[r] if v != "") >= 2:
-            header_row_idx = r
-            header_cols = [{"name": v, "idx": idx} for idx, v in enumerate(grid[r]) if v != ""]
-            break
-
-    if header_row_idx == -1:
-        return {"ok": False, "error": "Could not find an 'RSE' or 'Region' header column in this sheet."}
-
-    return _build_regions_from_grid(
-        grid, style_grid, merge_master, merge_covered,
-        header_row_idx, header_cols, sheet_names, active_sheet,
-        engine_used="openpyxl",
-    )
-
-
-def _build_regions_from_grid(
-    grid, style_grid, merge_master, merge_covered,
-    header_row_idx, header_cols, sheet_names, active_sheet,
-    engine_used="openpyxl",
-):
-    """Shared region/multi-block grouping logic used by both COM DisplayFormat and openpyxl."""
-    table_data = {}
-    region_notes = {}
-    region_headers = {}
-    region_header_styles = {}
-    region_explicit_merges = {}
-    extracted_routing = {}
-
-    current_region = ""
-    last_group_vals = {}
-    group_col_names = {"rse", "region", "ase", "specialty", "speciality", "zone", "territory"}
-    routing_col_names = {"to", "cc", "cc: zsi", "fixed cc"}
-
-    for r in range(header_row_idx + 1, len(grid)):
-        row = grid[r]
-        non_empty = [v for v in row if v != ""]
-        if not non_empty:
-            continue
-
-        matches_header = sum(
-            1 for h in header_cols if h["idx"] < len(row) and row[h["idx"]] and row[h["idx"]].lower() == h["name"].lower()
-        )
-        if matches_header >= 2:
-            header_cols = [{"name": v, "idx": idx} for idx, v in enumerate(row) if v != ""]
-            last_group_vals = {}
-            continue
-
-        first_two = " ".join(non_empty[:2]).lower()
-        if re.search(r"\btotal\b", first_two) and not any(re.match(r"^[A-Z]\d{3}$", v, re.I) for v in non_empty):
-            continue
-
-        note_idx = next((i for i, v in enumerate(row) if re.search(r"did not select|not selected|note\s*:", v, re.I)), -1)
-        if note_idx != -1:
-            label = row[note_idx]
-            detail = ", ".join(v for v in row[note_idx + 1:] if v != "")
-            if current_region:
-                region_notes.setdefault(current_region, []).append({"label": label, "detail": detail})
-            continue
-
-        row_obj = {}
-        row_styles = {}
-        row_merge_info = {}
-        for h in header_cols:
-            name = h["name"]
-            idx = h["idx"]
-            row_obj[name] = row[idx] if idx < len(row) else ""
-            if idx < len(style_grid[r]) and style_grid[r][idx]:
-                row_styles[name] = style_grid[r][idx]
-            key = f"{r}:{idx}"
-            if key in merge_master:
-                row_merge_info[name] = merge_master[key]
-            elif key in merge_covered:
-                row_merge_info[name] = {"covered": True}
-
-        rse_col = next((h for h in header_cols if re.match(r"^(rse|region)$", h["name"], re.I)), None)
-        reg_val = row_obj.get(rse_col["name"], "") if rse_col else ""
-        if not reg_val:
-            code_col = next((h for h in header_cols if re.match(r"^(ase|mpe|t\.?code|territory)$", h["name"], re.I)), None)
-            code_val = row_obj.get(code_col["name"], "") if code_col else ""
-            m = re.match(r"^([A-Za-z]+\d)", str(code_val))
-            if m:
-                reg_val = m.group(1).upper()
-            elif current_region:
-                reg_val = current_region
-
-        if not reg_val:
-            continue
-
-        if reg_val != current_region:
-            current_region = reg_val
-            last_group_vals = {}
-        if rse_col:
-            row_obj[rse_col["name"]] = current_region
-
-        for h in header_cols:
-            low = h["name"].lower()
-            if low in group_col_names:
-                if row_obj[h["name"]] != "":
-                    last_group_vals[low] = row_obj[h["name"]]
-                elif low in last_group_vals:
-                    row_obj[h["name"]] = last_group_vals[low]
-
-        if current_region not in table_data:
-            table_data[current_region] = []
-            region_headers[current_region] = [
-                h["name"] for h in header_cols if h["name"].lower() not in routing_col_names
-            ]
-            region_header_styles[current_region] = {}
-            region_explicit_merges[current_region] = []
-            for h in header_cols:
-                hs = style_grid[header_row_idx][h["idx"]] if h["idx"] < len(style_grid[header_row_idx]) else None
-                if hs:
-                    hs_copy = dict(hs)
-                    if hs_copy.get("bg") and not hs_copy.get("color") and is_dark_hex(hs_copy["bg"]):
-                        hs_copy["color"] = "#FFFFFF"
-                    region_header_styles[current_region][h["name"]] = hs_copy
-
-        to_val = row_obj.get("To") or row_obj.get("TO")
-        if to_val:
-            extracted_routing.setdefault(current_region, {})["to"] = to_val
-        cc_parts = []
-        if row_obj.get("CC: ZSI"):
-            cc_parts.append(row_obj["CC: ZSI"])
-        if row_obj.get("Fixed CC"):
-            cc_parts.append(row_obj["Fixed CC"])
-        if cc_parts:
-            extracted_routing.setdefault(current_region, {})["cc"] = "; ".join(cc_parts)
-        elif row_obj.get("CC") or row_obj.get("Cc"):
-            extracted_routing.setdefault(current_region, {})["cc"] = row_obj.get("CC") or row_obj.get("Cc")
-
-        rem_low = str(row_obj.get("Remarks", "")).lower()
-        row_obj["isRedRow"] = ("0 steps" in rem_low) or ("immediate attention" in rem_low)
-        row_obj["_styles"] = row_styles
-
-        table_data[current_region].append(row_obj)
-        region_explicit_merges[current_region].append(row_merge_info)
-
-    if not table_data:
-        return {"ok": False, "error": "No valid region rows found in this sheet."}
-
-    return {
-        "ok": True,
-        "engineUsed": engine_used,
-        "sheetNames": sheet_names,
-        "activeSheet": active_sheet,
-        "tableData": table_data,
-        "regionNotes": region_notes,
-        "regionHeaders": region_headers,
-        "regionHeaderStyles": region_header_styles,
-        "regionExplicitMerges": region_explicit_merges,
-        "extractedRouting": extracted_routing,
-    }
-
-
-def parse_excel_file_smart(file_path, requested_sheet=None):
-    """Try Microsoft Excel native DisplayFormat first; fall back to openpyxl seamlessly."""
-    res = parse_excel_com_displayformat(file_path, requested_sheet)
-    if res is not None:
-        return res
-    raw_bytes = Path(file_path).read_bytes()
-    return parse_excel_bytes_openpyxl(raw_bytes, requested_sheet)
-
-
-def parse_routing_excel_file(file_path):
-    """Parse To/CC routing Excel file directly in Python via openpyxl."""
-    if not HAS_OPENPYXL:
-        return {"ok": False, "error": "openpyxl is not installed."}
-    wb = openpyxl.load_workbook(file_path, data_only=True)
-    ws = wb[wb.sheetnames[0]]
-    rows = list(ws.iter_rows(values_only=True))
-    if not rows:
-        return {"ok": False, "error": "Routing file is empty."}
-    headers = [str(h or "").strip() for h in rows[0]]
-    rse_i = next((i for i, h in enumerate(headers) if h.lower() in ("rse", "region")), -1)
-    to_i = next((i for i, h in enumerate(headers) if h.lower() == "to"), -1)
-    zsi_i = next((i for i, h in enumerate(headers) if "zsi" in h.lower()), -1)
-    fix_i = next((i for i, h in enumerate(headers) if "fixed" in h.lower()), -1)
-    cc_i = next((i for i, h in enumerate(headers) if h.lower() == "cc"), -1)
-    if rse_i == -1:
-        return {"ok": False, "error": "Routing Excel must contain an 'RSE' or 'Region' column."}
-
-    parsed = {}
-    for row in rows[1:]:
-        reg = _format_cell_val(row[rse_i] if rse_i < len(row) else "")
-        if not reg:
-            continue
-        entry = {}
-        if to_i != -1 and to_i < len(row) and row[to_i]:
-            entry["to"] = str(row[to_i]).strip()
-        ccs = []
-        if zsi_i != -1 and zsi_i < len(row) and row[zsi_i]:
-            ccs.append(str(row[zsi_i]).strip())
-        if fix_i != -1 and fix_i < len(row) and row[fix_i]:
-            ccs.append(str(row[fix_i]).strip())
-        if ccs:
-            entry["cc"] = "; ".join(ccs)
-        elif cc_i != -1 and cc_i < len(row) and row[cc_i]:
-            entry["cc"] = str(row[cc_i]).strip()
-        parsed[reg] = entry
-    return {"ok": True, "routing": parsed, "count": len(parsed)}
-
-
 # ==============================================================================
 # EMBEDDED MODERN HTML / TAILWIND DESKTOP UI
 # ==============================================================================
@@ -2528,38 +2107,6 @@ HTML_UI = r"""<!DOCTYPE html>
             }
         }
 
-        async function batchOutlookDrafts() {
-            if (!window.pywebview || !window.pywebview.api) {
-                batchExportZip();
-                return;
-            }
-            const regions = Object.keys(tableData);
-            if (regions.length === 0) { showStatus("No data available.", true); return; }
-            const dateShort = document.getElementById('shortDate').value || "";
-            const dateLong = document.getElementById('longDate').value || "";
-            const subjectTemplate = document.getElementById('subjectTemplate').value || "";
-            const bodyTemplateHtml = document.getElementById('bodyEditor').innerHTML || "";
-            const fontFamily = document.getElementById('globalFontFamily')?.value || "Calibri, Arial, sans-serif";
-            const bodyFontSize = document.getElementById('bodyFontSize')?.value || "11pt";
-            const tableFontSize = document.getElementById('tableFontSize')?.value || "10.5pt";
-            const styles = buildEmailStyles(fontFamily, bodyFontSize, tableFontSize);
-
-            const drafts = [];
-            for (const region of regions) {
-                if (!tableData[region] || tableData[region].length === 0) continue;
-                const routing = routingData[region] || { to: "", cc: "" };
-                const finalSubject = subjectTemplate.replace(/\{region\}/gi, region).replace(/\{shortDate\}/gi, dateShort).replace(/\{longDate\}/gi, dateLong);
-                const finalBody = bodyTemplateHtml.replace(/\{region\}/gi, region).replace(/\{shortDate\}/gi, dateShort).replace(/\{longDate\}/gi, dateLong);
-                const tableHtml = generateTableHTML(region, fontFamily, tableFontSize);
-                const sigHtml = generateSignatureHTML(fontFamily, bodyFontSize);
-                const fullHtml = `<!DOCTYPE html><html><head><meta charset="utf-8">${styles}</head><body><div style="font-family: ${fontFamily}; font-size: ${bodyFontSize};">${finalBody}<br><br>${tableHtml}${sigHtml}</div></body></html>`;
-                drafts.push({ to: routing.to || "", cc: routing.cc || "", subject: finalSubject, html: fullHtml });
-            }
-            const res = await window.pywebview.api.batch_outlook_drafts(JSON.stringify(drafts));
-            if (res.startsWith("OK:")) showStatus(res.slice(3));
-            else showStatus(res, true);
-        }
-
         function showFeedback() {
             const feedback = document.getElementById('copyFeedback');
             feedback.style.opacity = '1';
@@ -2668,6 +2215,28 @@ HTML_UI = r"""<!DOCTYPE html>
                 const content = await zip.generateAsync({ type: "blob" });
                 const url = URL.createObjectURL(content);
                 const a = document.createElement('a');
+                a.href = url;
+                a.download = zipName;
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                URL.revokeObjectURL(url);
+            }
+        }
+
+        function initializeDates() {
+            const today = new Date();
+            const dd = String(today.getDate()).padStart(2, '0');
+            const mm = String(today.getMonth() + 1).padStart(2, '0');
+            const yy = String(today.getFullYear()).slice(-2);
+            document.getElementById('shortDate').value = `${dd}.${mm}.${yy}`;
+            const months = [
+                "January", "February", "March", "April", "May", "June",
+                "July", "August", "September", "October", "November", "December"
+            ];
+            document.getElementById('longDate').value = `${today.getDate()} ${months[today.getMonth()]} ${today.getFullYear()}`;
+        }
+
         let desktopMemoryLoaded = false;
 
         async function syncDesktopMemory() {
@@ -2729,11 +2298,14 @@ class DesktopApi:
         global _CURRENT_EXCEL_PATH
         if _WINDOW is None:
             return {"ok": False, "error": "Window not ready."}
-        result = _WINDOW.create_file_dialog(
-            _get_dialog_mode("OPEN"),
-            allow_multiple=False,
-            file_types=("Excel Files (*.xlsx;*.xlsm;*.xls)", "All files (*.*)"),
-        )
+        try:
+            result = _WINDOW.create_file_dialog(
+                _get_dialog_mode("OPEN"),
+                allow_multiple=False,
+                file_types=("Excel Files (*.xlsx;*.xlsm;*.xls)", "All files (*.*)"),
+            )
+        except Exception as e:
+            return {"ok": False, "error": f"File dialog error: {e}"}
         if not result:
             return {"cancelled": True}
         file_path = result[0] if isinstance(result, (list, tuple)) else result
