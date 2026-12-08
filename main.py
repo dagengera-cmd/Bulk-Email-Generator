@@ -1,4 +1,5 @@
 import base64
+import datetime
 import io
 import json
 import os
@@ -31,7 +32,15 @@ PARSE_LOCK = threading.Lock()
 # Keep window and job state outside DesktopApi to avoid pywebview js_api circular-reference hangs
 _WINDOW = None
 _CURRENT_EXCEL_PATH = None
-_PARSE_STATE = {"status": "idle", "result": None}
+_PARSE_STATE = {"status": "idle", "result": None, "job_id": 0}
+
+
+def _get_dialog_mode(kind):
+    """Compatible with both pywebview 5.x (OPEN_DIALOG/SAVE_DIALOG) and 6.x+ (FileDialog enum)."""
+    fd = getattr(webview, "FileDialog", None)
+    if fd is not None:
+        return fd.OPEN if kind == "OPEN" else fd.SAVE
+    return webview.OPEN_DIALOG if kind == "OPEN" else webview.SAVE_DIALOG
 
 
 # ==============================================================================
@@ -54,11 +63,15 @@ def _bgr_int_to_hex(color_val):
 
 
 def _format_cell_val(raw_val):
-    """Normalize cell values cleanly for display."""
+    """Normalize cell values cleanly for display (including Excel dates & floats)."""
     if raw_val is None:
         return ""
-    if isinstance(raw_val, float) and raw_val.is_integer():
-        return str(int(raw_val))
+    if isinstance(raw_val, (datetime.datetime, datetime.date)):
+        return raw_val.strftime("%d-%b-%Y").lstrip("0")
+    if isinstance(raw_val, float):
+        if raw_val.is_integer():
+            return str(int(raw_val))
+        return f"{raw_val:.4f}".rstrip("0").rstrip(".")
     return str(raw_val).strip()
 
 
@@ -163,7 +176,7 @@ def openpyxl_color_to_hex(color_obj, theme_palette):
 
 
 def build_cf_lookup(ws, theme_palette):
-    """Parse basic openpyxl Conditional Formatting rules (cellIs / containsText) for fallback mode."""
+    """Parse openpyxl Conditional Formatting rules (cellIs / containsText / between) for fallback mode."""
     entries = []
     try:
         for cf in ws.conditional_formatting:
@@ -173,8 +186,12 @@ def build_cf_lookup(ws, theme_palette):
                 if dxf is None:
                     continue
                 st = {}
-                if dxf.fill and dxf.fill.fgColor:
-                    bg = openpyxl_color_to_hex(dxf.fill.fgColor, theme_palette)
+                if dxf.fill:
+                    # Excel stores solid CF fills in bgColor (or fgColor depending on version)
+                    bg = (
+                        openpyxl_color_to_hex(getattr(dxf.fill, "fgColor", None), theme_palette)
+                        or openpyxl_color_to_hex(getattr(dxf.fill, "bgColor", None), theme_palette)
+                    )
                     if bg:
                         st["bg"] = bg
                 if dxf.font:
@@ -228,6 +245,11 @@ def _matches_cf_rule(entry, raw_val, str_val):
                 return num_val >= num_t
             if op == "notEqual":
                 return num_val != num_t
+            if op in ("between", "notBetween") and len(formulas) >= 2:
+                num_t2 = float(str(formulas[1]).strip().strip('"'))
+                lo, hi = min(num_t, num_t2), max(num_t, num_t2)
+                in_b = lo <= num_val <= hi
+                return in_b if op == "between" else (not in_b)
         except Exception:
             return False
     return False
@@ -280,6 +302,9 @@ def parse_excel_com_displayformat(file_path, requested_sheet=None):
     if not HAS_WIN32COM:
         return None
 
+    is_legacy_xls = str(file_path).lower().endswith(".xls")
+    max_com_rows = 600 if is_legacy_xls else 250
+
     with COM_LOCK:
         pythoncom.CoInitialize()
         excel = None
@@ -290,9 +315,498 @@ def parse_excel_com_displayformat(file_path, requested_sheet=None):
             excel.DisplayAlerts = False
             excel.ScreenUpdating = False
             try:
+                excel.AskToUpdateLinks = False
                 excel.EnableEvents = False
             except Exception:
                 pass
+
+            wb = excel.Workbooks.Open(
+                os.path.abspath(file_path),
+                UpdateLinks=0,
+                ReadOnly=True,
+                Password="",
+                IgnoreReadOnlyRecommended=True,
+            )
+            sheet_names = [s.Name for s in wb.Worksheets]
+            if not sheet_names:
+                return {"ok": False, "error": "Workbook contains no sheets."}
+
+            active_sheet = requested_sheet if (requested_sheet in sheet_names) else sheet_names[0]
+            ws = wb.Worksheets(active_sheet)
+            used = ws.UsedRange
+            if used is None:
+                return {"ok": False, "error": f"Worksheet '{active_sheet}' is empty."}
+
+            start_r = used.Row
+            start_c = used.Column
+            raw_matrix = used.Value
+            if raw_matrix is None:
+                return {"ok": False, "error": f"Worksheet '{active_sheet}' is empty."}
+            if not isinstance(raw_matrix, tuple):
+                raw_matrix = ((raw_matrix,),)
+            elif raw_matrix and not isinstance(raw_matrix[0], tuple):
+                raw_matrix = (raw_matrix,)
+
+            raw_rows = list(raw_matrix)
+            while raw_rows and all(v is None or str(v).strip() == "" for v in raw_rows[-1]):
+                raw_rows.pop()
+            if not raw_rows:
+                return {"ok": False, "error": f"Worksheet '{active_sheet}' is empty."}
+
+            # Fall back to fast openpyxl for large .xlsx sheets to keep loading instant
+            if len(raw_rows) > max_com_rows:
+                return None
+
+            grid = [[_format_cell_val(v) for v in r] for r in raw_rows]
+            num_rows = len(grid)
+            num_cols = len(grid[0])
+
+            header_row_idx = -1
+            header_cols = []
+            for r in range(num_rows):
+                rse_idx = next((i for i, v in enumerate(grid[r]) if re.match(r"^(rse|region)$", v, re.I)), -1)
+                if rse_idx != -1 and sum(1 for v in grid[r] if v != "") >= 2:
+                    header_row_idx = r
+                    header_cols = [{"name": v, "idx": idx} for idx, v in enumerate(grid[r]) if v != ""]
+                    break
+
+            if header_row_idx == -1:
+                return {"ok": False, "error": "Could not find an 'RSE' or 'Region' header column in this sheet."}
+
+            # Detect whether the used range has any merged cells at all (saves thousands of COM calls)
+            try:
+                sheet_has_merges = (used.MergeCells is not False)
+            except Exception:
+                sheet_has_merges = True
+
+            active_col_indices = sorted({h["idx"] for h in header_cols})
+            style_grid = [[None] * num_cols for _ in range(num_rows)]
+            merge_master = {}
+            merge_covered = set()
+            seen_merge_addrs = set()
+            align_map = {-4131: "left", -4108: "center", -4152: "right"}
+
+            for r in range(header_row_idx, num_rows):
+                if all(grid[r][c] == "" for c in range(num_cols)):
+                    continue
+                excel_r = start_r + r
+                for c in active_col_indices:
+                    key = f"{r}:{c}"
+                    if key in merge_covered:
+                        continue
+                    excel_c = start_c + c
+                    try:
+                        cell = ws.Cells(excel_r, excel_c)
+
+                        # Preserve exact formatted text (e.g. percentages/dates) unless Excel shows ###
+                        raw_v = raw_rows[r][c]
+                        if isinstance(raw_v, (datetime.datetime, datetime.date, float)):
+                            disp_txt = str(cell.Text or "").strip()
+                            if disp_txt and not set(disp_txt).issubset({"#"}):
+                                grid[r][c] = disp_txt
+
+                        top_rs, top_cs = 1, 1
+                        if sheet_has_merges and cell.MergeCells:
+                            ma = cell.MergeArea
+                            addr = ma.Address
+                            if addr not in seen_merge_addrs:
+                                seen_merge_addrs.add(addr)
+                                top_r = ma.Row - start_r
+                                left_c = ma.Column - start_c
+                                top_rs = ma.Rows.Count
+                                top_cs = ma.Columns.Count
+                                if 0 <= top_r < num_rows and 0 <= left_c < num_cols:
+                                    top_val = grid[top_r][left_c]
+                                    if top_rs > 1 or top_cs > 1:
+                                        merge_master[f"{top_r}:{left_c}"] = {"rs": top_rs, "cs": top_cs}
+                                    for rr in range(top_r, min(top_r + top_rs, num_rows)):
+                                        for cc in range(left_c, min(left_c + top_cs, num_cols)):
+                                            if not (rr == top_r and cc == left_c) and (top_rs > 1 or top_cs > 1):
+                                                merge_covered.add(f"{rr}:{cc}")
+                                            if grid[rr][cc] == "" and top_val != "":
+                                                grid[rr][cc] = top_val
+
+                        df = cell.DisplayFormat
+                        st = {}
+                        interior = df.Interior
+                        if interior.ColorIndex != -4142 and interior.Pattern != -4142:
+                            bg_hex = _bgr_int_to_hex(interior.Color)
+                            if bg_hex:
+                                st["bg"] = bg_hex
+
+                        font = df.Font
+                        fg_hex = _bgr_int_to_hex(font.Color)
+                        if fg_hex:
+                            st["color"] = fg_hex
+                        if bool(font.Bold):
+                            st["bold"] = True
+                        if bool(font.Italic):
+                            st["italic"] = True
+
+                        h_align = align_map.get(df.HorizontalAlignment)
+                        if h_align:
+                            st["align"] = h_align
+
+                        if st:
+                            style_grid[r][c] = st
+                            if top_rs > 1 or top_cs > 1:
+                                for rr in range(r, min(r + top_rs, num_rows)):
+                                    for cc in range(c, min(c + top_cs, num_cols)):
+                                        if style_grid[rr][cc] is None:
+                                            style_grid[rr][cc] = dict(st)
+                    except Exception:
+                        continue
+
+            return _build_regions_from_grid(
+                grid, style_grid, merge_master, merge_covered,
+                header_row_idx, header_cols, sheet_names, active_sheet,
+                engine_used="Excel DisplayFormat",
+            )
+        except Exception:
+            return None
+        finally:
+            try:
+                if wb is not None:
+                    wb.Close(False)
+            except Exception:
+                pass
+            try:
+                if excel is not None:
+                    excel.Quit()
+            except Exception:
+                pass
+            pythoncom.CoUninitialize()
+
+
+# ==============================================================================
+# OPENPYXL FALLBACK PARSER
+# ==============================================================================
+def parse_excel_bytes_openpyxl(raw_bytes, requested_sheet=None):
+    """Parse an Excel workbook from bytes using openpyxl with trimmed bounds & style fidelity."""
+    if not HAS_OPENPYXL:
+        return {"ok": False, "error": "openpyxl is not installed."}
+
+    wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True)
+    try:
+        sheet_names = list(wb.sheetnames)
+        if not sheet_names:
+            return {"ok": False, "error": "Workbook contains no sheets."}
+
+        active_sheet = requested_sheet if (requested_sheet in sheet_names) else sheet_names[0]
+        ws = wb[active_sheet]
+        theme_palette = extract_theme_palette(wb)
+        cf_entries = build_cf_lookup(ws, theme_palette)
+
+        max_r = min(ws.max_row or 0, 10000)
+        max_c = min(ws.max_column or 0, 50)
+        if max_r == 0 or max_c == 0:
+            return {"ok": False, "error": f"Worksheet '{active_sheet}' is empty."}
+
+        raw_grid = []
+        grid = []
+        last_non_empty_r = -1
+        last_non_empty_c = -1
+        for r_idx, row_tuple in enumerate(ws.iter_rows(min_row=1, max_row=max_r, min_col=1, max_col=max_c, values_only=True)):
+            row_vals = [_format_cell_val(v) for v in row_tuple]
+            raw_grid.append(row_tuple)
+            grid.append(row_vals)
+            for c_idx, sv in enumerate(row_vals):
+                if sv != "":
+                    last_non_empty_r = r_idx
+                    if c_idx > last_non_empty_c:
+                        last_non_empty_c = c_idx
+
+        if last_non_empty_r < 0 or last_non_empty_c < 0:
+            return {"ok": False, "error": f"Worksheet '{active_sheet}' is empty."}
+
+        num_r = last_non_empty_r + 1
+        num_c = last_non_empty_c + 1
+        grid = [row[:num_c] for row in grid[:num_r]]
+        raw_grid = [row[:num_c] for row in raw_grid[:num_r]]
+
+        # Find header row first so we skip styling rows above it
+        header_row_idx = -1
+        header_cols = []
+        for r in range(num_r):
+            rse_idx = next((i for i, v in enumerate(grid[r]) if re.match(r"^(rse|region)$", v, re.I)), -1)
+            if rse_idx != -1 and sum(1 for v in grid[r] if v != "") >= 2:
+                header_row_idx = r
+                header_cols = [{"name": v, "idx": idx} for idx, v in enumerate(grid[r]) if v != ""]
+                break
+
+        if header_row_idx == -1:
+            return {"ok": False, "error": "Could not find an 'RSE' or 'Region' header column in this sheet."}
+
+        # Single sequential pass over cells starting at header_row_idx (no empty cell creation)
+        style_grid = [[None] * num_c for _ in range(num_r)]
+        for r_offset, cell_row in enumerate(
+            ws.iter_rows(min_row=header_row_idx + 1, max_row=num_r, min_col=1, max_col=num_c, values_only=False)
+        ):
+            r = header_row_idx + r_offset
+            if not any(grid[r]):
+                continue
+            for c, cell in enumerate(cell_row):
+                style_grid[r][c] = extract_cell_style_openpyxl(
+                    cell, r + 1, c + 1, raw_grid[r][c], grid[r][c], theme_palette, cf_entries
+                )
+
+        merge_master = {}
+        merge_covered = set()
+        for rng in ws.merged_cells.ranges:
+            top_r = rng.min_row - 1
+            bot_r = min(rng.max_row - 1, num_r - 1)
+            left_c = rng.min_col - 1
+            right_c = min(rng.max_col - 1, num_c - 1)
+            if top_r < 0 or left_c < 0 or top_r >= num_r or left_c >= num_c:
+                continue
+            top_val = grid[top_r][left_c]
+            top_style = style_grid[top_r][left_c]
+            rs = (bot_r - top_r) + 1
+            cs = (right_c - left_c) + 1
+            if rs > 1 or cs > 1:
+                merge_master[f"{top_r}:{left_c}"] = {"rs": rs, "cs": cs}
+            for rr in range(top_r, bot_r + 1):
+                for cc in range(left_c, right_c + 1):
+                    if not (rr == top_r and cc == left_c) and (rs > 1 or cs > 1):
+                        merge_covered.add(f"{rr}:{cc}")
+                    if grid[rr][cc] == "" and top_val != "":
+                        grid[rr][cc] = top_val
+                    if style_grid[rr][cc] is None and top_style is not None:
+                        style_grid[rr][cc] = dict(top_style)
+
+        return _build_regions_from_grid(
+            grid, style_grid, merge_master, merge_covered,
+            header_row_idx, header_cols, sheet_names, active_sheet,
+            engine_used="openpyxl",
+        )
+    finally:
+        try:
+            wb.close()
+        except Exception:
+            pass
+
+
+def _dedupe_header_cols(row):
+    """Build header_cols from a row, deduplicating identical column names to avoid overwrites."""
+    cols = []
+    seen = {}
+    for idx, v in enumerate(row):
+        if v == "":
+            continue
+        base = v
+        if base.lower() in seen:
+            seen[base.lower()] += 1
+            name = f"{base} ({seen[base.lower()]})"
+        else:
+            seen[base.lower()] = 1
+            name = base
+        cols.append({"name": name, "idx": idx})
+    return cols
+
+
+def _build_regions_from_grid(
+    grid, style_grid, merge_master, merge_covered,
+    header_row_idx, header_cols, sheet_names, active_sheet,
+    engine_used="openpyxl",
+):
+    """Shared region/multi-block grouping logic used by both COM DisplayFormat and openpyxl."""
+    header_cols = _dedupe_header_cols(grid[header_row_idx])
+    active_header_row_idx = header_row_idx
+
+    table_data = {}
+    region_notes = {}
+    region_headers = {}
+    region_header_styles = {}
+    region_explicit_merges = {}
+    extracted_routing = {}
+
+    current_region = ""
+    last_group_vals = {}
+    group_col_names = {"rse", "region", "ase", "specialty", "speciality", "zone", "territory"}
+    routing_col_names = {"to", "cc", "cc: zsi", "fixed cc"}
+
+    for r in range(header_row_idx + 1, len(grid)):
+        row = grid[r]
+        non_empty = [v for v in row if v != ""]
+        if not non_empty:
+            continue
+
+        matches_header = sum(
+            1 for h in header_cols if h["idx"] < len(row) and row[h["idx"]] and row[h["idx"]].lower() == h["name"].lower()
+        )
+        if matches_header >= 2:
+            header_cols = _dedupe_header_cols(row)
+            active_header_row_idx = r
+            last_group_vals = {}
+            continue
+
+        first_two = " ".join(non_empty[:2]).lower()
+        if re.search(r"\btotal\b", first_two) and not any(re.match(r"^[A-Z]{1,3}\d{2,4}$", v, re.I) for v in non_empty):
+            continue
+
+        note_idx = next((i for i, v in enumerate(row) if re.search(r"did not select|not selected|note\s*:", v, re.I)), -1)
+        if note_idx != -1:
+            label = row[note_idx]
+            detail = ", ".join(v for v in row[note_idx + 1:] if v != "")
+            if current_region:
+                region_notes.setdefault(current_region, []).append({"label": label, "detail": detail})
+            continue
+
+        row_obj = {}
+        row_styles = {}
+        row_merge_info = {}
+        for h in header_cols:
+            name = h["name"]
+            idx = h["idx"]
+            row_obj[name] = row[idx] if idx < len(row) else ""
+            if idx < len(style_grid[r]) and style_grid[r][idx]:
+                row_styles[name] = style_grid[r][idx]
+            key = f"{r}:{idx}"
+            if key in merge_master:
+                row_merge_info[name] = merge_master[key]
+            elif key in merge_covered:
+                row_merge_info[name] = {"covered": True}
+
+        rse_col = next((h for h in header_cols if re.match(r"^(rse|region)$", h["name"], re.I)), None)
+        reg_val = row_obj.get(rse_col["name"], "") if rse_col else ""
+        if not reg_val:
+            code_col = next((h for h in header_cols if re.match(r"^(ase|mpe|t\.?code|territory)$", h["name"], re.I)), None)
+            code_val = row_obj.get(code_col["name"], "") if code_col else ""
+            m = re.match(r"^([A-Za-z]+\d)", str(code_val))
+            if m:
+                reg_val = m.group(1).upper()
+            elif current_region:
+                reg_val = current_region
+
+        if not reg_val:
+            continue
+
+        if reg_val != current_region:
+            current_region = reg_val
+            last_group_vals = {}
+        if rse_col:
+            row_obj[rse_col["name"]] = current_region
+
+        for h in header_cols:
+            low = h["name"].lower()
+            if low in group_col_names:
+                if row_obj[h["name"]] != "":
+                    last_group_vals[low] = row_obj[h["name"]]
+                elif low in last_group_vals:
+                    row_obj[h["name"]] = last_group_vals[low]
+
+        if current_region not in table_data:
+            table_data[current_region] = []
+            region_headers[current_region] = [
+                h["name"] for h in header_cols if h["name"].lower() not in routing_col_names
+            ]
+            region_header_styles[current_region] = {}
+            region_explicit_merges[current_region] = []
+            for h in header_cols:
+                hs = style_grid[active_header_row_idx][h["idx"]] if h["idx"] < len(style_grid[active_header_row_idx]) else None
+                if hs:
+                    hs_copy = dict(hs)
+                    if hs_copy.get("bg") and not hs_copy.get("color") and is_dark_hex(hs_copy["bg"]):
+                        hs_copy["color"] = "#FFFFFF"
+                    region_header_styles[current_region][h["name"]] = hs_copy
+
+        to_val = row_obj.get("To") or row_obj.get("TO")
+        if to_val:
+            extracted_routing.setdefault(current_region, {})["to"] = to_val
+        cc_parts = []
+        if row_obj.get("CC: ZSI"):
+            cc_parts.append(row_obj["CC: ZSI"])
+        if row_obj.get("Fixed CC"):
+            cc_parts.append(row_obj["Fixed CC"])
+        if cc_parts:
+            extracted_routing.setdefault(current_region, {})["cc"] = "; ".join(cc_parts)
+        elif row_obj.get("CC") or row_obj.get("Cc"):
+            extracted_routing.setdefault(current_region, {})["cc"] = row_obj.get("CC") or row_obj.get("Cc")
+
+        rem_low = str(row_obj.get("Remarks", "")).lower()
+        row_obj["isRedRow"] = ("0 steps" in rem_low) or ("immediate attention" in rem_low)
+        row_obj["_styles"] = row_styles
+
+        table_data[current_region].append(row_obj)
+        region_explicit_merges[current_region].append(row_merge_info)
+
+    if not table_data:
+        return {"ok": False, "error": "No valid region rows found in this sheet."}
+
+    return {
+        "ok": True,
+        "engineUsed": engine_used,
+        "sheetNames": sheet_names,
+        "activeSheet": active_sheet,
+        "tableData": table_data,
+        "regionNotes": region_notes,
+        "regionHeaders": region_headers,
+        "regionHeaderStyles": region_header_styles,
+        "regionExplicitMerges": region_explicit_merges,
+        "extractedRouting": extracted_routing,
+    }
+
+
+def parse_excel_file_smart(file_path, requested_sheet=None):
+    """Try Microsoft Excel native DisplayFormat first; fall back to openpyxl seamlessly."""
+    res = parse_excel_com_displayformat(file_path, requested_sheet)
+    if res is not None:
+        return res
+    if str(file_path).lower().endswith(".xls"):
+        return {
+            "ok": False,
+            "error": "Legacy .xls file could not be read via Excel COM. Please save it as .xlsx in Excel and try again.",
+        }
+    raw_bytes = Path(file_path).read_bytes()
+    return parse_excel_bytes_openpyxl(raw_bytes, requested_sheet)
+
+
+def parse_routing_excel_file(file_path):
+    """Parse To/CC routing Excel file directly in Python via openpyxl."""
+    if not HAS_OPENPYXL:
+        return {"ok": False, "error": "openpyxl is not installed."}
+    if str(file_path).lower().endswith(".xls"):
+        return {"ok": False, "error": "Legacy .xls routing files are not supported. Please save as .xlsx."}
+    wb = openpyxl.load_workbook(file_path, data_only=True)
+    try:
+        ws = wb[wb.sheetnames[0]]
+        rows = list(ws.iter_rows(values_only=True))
+        if not rows:
+            return {"ok": False, "error": "Routing file is empty."}
+        headers = [str(h or "").strip() for h in rows[0]]
+        rse_i = next((i for i, h in enumerate(headers) if h.lower() in ("rse", "region")), -1)
+        to_i = next((i for i, h in enumerate(headers) if h.lower() == "to"), -1)
+        zsi_i = next((i for i, h in enumerate(headers) if "zsi" in h.lower()), -1)
+        fix_i = next((i for i, h in enumerate(headers) if "fixed" in h.lower()), -1)
+        cc_i = next((i for i, h in enumerate(headers) if h.lower() == "cc"), -1)
+        if rse_i == -1:
+            return {"ok": False, "error": "Routing Excel must contain an 'RSE' or 'Region' column."}
+
+        parsed = {}
+        for row in rows[1:]:
+            reg = _format_cell_val(row[rse_i] if rse_i < len(row) else "")
+            if not reg:
+                continue
+            entry = {}
+            if to_i != -1 and to_i < len(row) and row[to_i]:
+                entry["to"] = str(row[to_i]).strip()
+            ccs = []
+            if zsi_i != -1 and zsi_i < len(row) and row[zsi_i]:
+                ccs.append(str(row[zsi_i]).strip())
+            if fix_i != -1 and fix_i < len(row) and row[fix_i]:
+                ccs.append(str(row[fix_i]).strip())
+            if ccs:
+                entry["cc"] = "; ".join(ccs)
+            elif cc_i != -1 and cc_i < len(row) and row[cc_i]:
+                entry["cc"] = str(row[cc_i]).strip()
+            parsed[reg] = entry
+        return {"ok": True, "routing": parsed, "count": len(parsed)}
+    finally:
+        try:
+            wb.close()
+        except Exception:
+            pass
+
 
             wb = excel.Workbooks.Open(
                 os.path.abspath(file_path),
@@ -757,6 +1271,10 @@ HTML_UI = r"""<!DOCTYPE html>
             vertical-align: middle;
             white-space: nowrap;
         }
+        .email-table td.remarks-cell {
+            white-space: normal;
+            max-width: 280px;
+        }
         .email-table.excel-retained {
             border: 1px solid #d1d5db;
         }
@@ -990,7 +1508,7 @@ HTML_UI = r"""<!DOCTYPE html>
                     </div>
                     <div>
                         <label class="block text-[10px] font-semibold text-slate-500 uppercase mb-0.5">Subject Line</label>
-                        <input type="text" id="subjectTemplate" onfocus="lastFocusedTarget = this" ondragover="allowDrop(event)" ondrop="handleDrop(event)" class="w-full border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 focus:ring-2 focus:ring-indigo-500 focus:outline-none" value="RE: Shelving Status of Ventrax HFA Inhaler {shortDate} of {region}" oninput="scheduleTextRender(true)">
+                        <input type="text" id="subjectTemplate" onfocus="lastFocusedTarget = this" onblur="saveMemoryToDisk()" ondragover="allowDrop(event)" ondrop="handleDrop(event)" class="w-full border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 focus:ring-2 focus:ring-indigo-500 focus:outline-none" value="RE: Shelving Status of Ventrax HFA Inhaler {shortDate} of {region}" oninput="scheduleTextRender(true)">
                     </div>
                     <div>
                         <label class="block text-[10px] font-semibold text-slate-500 uppercase mb-0.5">Opening Body Text</label>
@@ -1022,7 +1540,7 @@ HTML_UI = r"""<!DOCTYPE html>
                             <button type="button" onmousedown="event.preventDefault(); execBodyCmd('hiliteColor', '#fef08a')" class="px-1.5 py-0.5 rounded bg-yellow-200 text-[10px] font-bold text-slate-800">H</button>
                             <button type="button" onmousedown="event.preventDefault(); execBodyCmd('removeFormat'); onSettingChange();" class="ml-auto px-1.5 py-0.5 rounded hover:bg-white text-[10px] text-slate-500">Clear</button>
                         </div>
-                        <div id="bodyEditor" contenteditable="true" onfocus="lastFocusedTarget = this" ondragover="allowDrop(event)" ondrop="handleDrop(event)" oninput="scheduleTextRender(true)" class="w-full min-h-[85px] border border-slate-300 rounded-b-lg px-2.5 py-2 text-xs text-slate-800 bg-white focus:ring-2 focus:ring-indigo-500 focus:outline-none leading-relaxed">Dear Vai,<br><br>Please find below the MPE-wise shelving status of Ventrax HFA Inhaler (VHI) as of {longDate}</div>
+                        <div id="bodyEditor" contenteditable="true" onfocus="lastFocusedTarget = this" onblur="saveMemoryToDisk()" ondragover="allowDrop(event)" ondrop="handleDrop(event)" oninput="scheduleTextRender(true)" class="w-full min-h-[85px] border border-slate-300 rounded-b-lg px-2.5 py-2 text-xs text-slate-800 bg-white focus:ring-2 focus:ring-indigo-500 focus:outline-none leading-relaxed">Dear Vai,<br><br>Please find below the MPE-wise shelving status of Ventrax HFA Inhaler (VHI) as of {longDate}</div>
                     </div>
                 </div>
 
@@ -1070,7 +1588,7 @@ HTML_UI = r"""<!DOCTYPE html>
                             <button type="button" onmousedown="event.preventDefault(); execSigCmd('removeFormat'); onSettingChange();" class="ml-auto px-1.5 py-0.5 rounded hover:bg-white text-[10px] text-slate-500">Clear</button>
                         </div>
 
-                        <div id="sigPasteBox" contenteditable="true" oninput="scheduleSigRender(true)" class="w-full min-h-[90px] max-h-48 overflow-y-auto border border-slate-300 rounded-b-lg p-2.5 bg-slate-50/50 focus:bg-white focus:ring-2 focus:ring-indigo-500 focus:outline-none text-[11px] leading-relaxed">
+                        <div id="sigPasteBox" contenteditable="true" onblur="saveMemoryToDisk()" oninput="scheduleSigRender(true)" class="w-full min-h-[90px] max-h-48 overflow-y-auto border border-slate-300 rounded-b-lg p-2.5 bg-slate-50/50 focus:bg-white focus:ring-2 focus:ring-indigo-500 focus:outline-none text-[11px] leading-relaxed">
                             <p style="margin: 0 0 8px 0; color: #1f4e79; font-weight: bold;">Thanks and regards,</p>
                             <p style="margin: 0; color: #595959;">
                                 <span style="color: #2e75b6; font-weight: bold;">S.M. Masrakul Islam Medha</span> | Brand Executive, Strategic Brand Management | Beximco Pharmaceuticals PLC. | 19 Dhanmondi R/A, Road #7, Dhaka 1205 | Bangladesh
@@ -1146,6 +1664,30 @@ HTML_UI = r"""<!DOCTYPE html>
         let sigRenderTimer = null;
         let lastSavedJson = "";
         let isBusy = false;
+
+        function escapeHtml(str) {
+            return String(str ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;');
+        }
+
+        function encodeMimeHeader(str) {
+            const text = String(str ?? '');
+            if (/^[\x20-\x7E]*$/.test(text)) return text;
+            const bytes = new TextEncoder().encode(text);
+            let bin = '';
+            for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+            return `=?UTF-8?B?${btoa(bin)}?=`;
+        }
+
+        function parseNumericCell(val) {
+            if (typeof val === 'number') return Number.isFinite(val) ? val : NaN;
+            const cleaned = String(val ?? '').trim().replace(/,/g, '');
+            if (cleaned === '') return NaN;
+            return Number(cleaned);
+        }
 
         const DEFAULT_LOGO_B64 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAMgAAAAyCAYAAAC0Z5aCAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAH1SURBVGhD7djbbsIwEAXQvjfpv//puzgldk2J7e7a8gVzTCCK1x7aFv8mXGZmZiY9k05E7X/v/z9cE0wKk70qjQWwZ2YvG1PZqj5r/T53m0r/jJtL7Lq9s6lX0zZtvP1W+1c3/GjX1cZ36Z6c3H3fHq3P+/4rNq2T3m9u78+J11bT80Jq207f2+zU/tA2vN4n3eZ/y0qVwG95O/b2m1695f3/v7uL2eF1+5/hV0451Xo/rZ83t/zL4u3P92f1F8F8M/N3p8r/0M1u34eX/3/Gf1Vj9+P19vN6tq6n7X/1u/v1vP/+T6Hn5t7+Xv72Lq3H2d+bTj8/7l0L/a9t/c+f31P6X//dvdv3f8n1f2n73e/gV2xP8Gk8vj4AAAAASUVORK5CYII=";
 
@@ -1388,9 +1930,26 @@ HTML_UI = r"""<!DOCTYPE html>
             if (!file) return;
             const reader = new FileReader();
             reader.onload = function(e) {
-                customSigLogoData = e.target.result;
-                document.getElementById('clearCustomLogoBtn').classList.remove('hidden');
-                scheduleSigRender(true);
+                const img = new Image();
+                img.onload = function() {
+                    // Resize large logos so profile.json and emails stay lightweight
+                    const maxH = 120;
+                    const scale = img.height > maxH ? (maxH / img.height) : 1;
+                    const canvas = document.createElement('canvas');
+                    canvas.width = Math.max(1, Math.round(img.width * scale));
+                    canvas.height = Math.max(1, Math.round(img.height * scale));
+                    const ctx = canvas.getContext('2d');
+                    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                    customSigLogoData = canvas.toDataURL('image/png');
+                    document.getElementById('clearCustomLogoBtn').classList.remove('hidden');
+                    scheduleSigRender(true);
+                };
+                img.onerror = function() {
+                    customSigLogoData = e.target.result;
+                    document.getElementById('clearCustomLogoBtn').classList.remove('hidden');
+                    scheduleSigRender(true);
+                };
+                img.src = e.target.result;
             };
             reader.readAsDataURL(file);
         }
@@ -1493,8 +2052,13 @@ HTML_UI = r"""<!DOCTYPE html>
         }
 
         async function pollExcelParseJob(btn) {
+            const startedAt = Date.now();
             try {
                 while (true) {
+                    if (Date.now() - startedAt > 90000) {
+                        showStatus("Excel parsing timed out after 90s. Try saving a smaller sheet as .xlsx.", true);
+                        break;
+                    }
                     await new Promise(r => setTimeout(r, 150));
                     const state = await window.pywebview.api.get_parse_status();
                     if (!state || state.status === "running") continue;
@@ -1624,9 +2188,9 @@ HTML_UI = r"""<!DOCTYPE html>
             let isColumnNumeric = {};
             columns.forEach(col => {
                 totals[col] = 0;
-                const numericValues = data.map(r => r[col]).filter(v => v !== '' && !isNaN(v));
+                const numericValues = data.map(r => parseNumericCell(r[col])).filter(v => !Number.isNaN(v));
                 let isNum = numericValues.length > 0;
-                if (/code|ase|rse|mpe|territory|specialty|speciality|remarks/i.test(col)) isNum = false;
+                if (/code|ase|rse|mpe|territory|specialty|speciality|remarks|%/i.test(col)) isNum = false;
                 isColumnNumeric[col] = isNum;
             });
 
@@ -1639,16 +2203,39 @@ HTML_UI = r"""<!DOCTYPE html>
             const explicitMerges = regionExplicitMerges[region] || [];
 
             if (mergeEnabled) {
-                // 1. Apply exact 2D merges from Excel
+                // 1. Safely apply & clamp exact 2D merges from Excel so skipped rows/columns never corrupt spans
                 for (let r = 0; r < data.length; r++) {
                     const mRow = explicitMerges[r] || {};
-                    columns.forEach(col => {
-                        if (mRow[col] && mRow[col].covered) {
-                            cellMap[r][col] = null;
-                        } else if (mRow[col] && (mRow[col].rs > 1 || mRow[col].cs > 1)) {
-                            cellMap[r][col] = { rs: mRow[col].rs || 1, cs: mRow[col].cs || 1 };
+                    for (let cIdx = 0; cIdx < columns.length; cIdx++) {
+                        const col = columns[cIdx];
+                        if (cellMap[r][col] === null) continue;
+                        const m = mRow[col];
+                        if (m && !m.covered && (m.rs > 1 || m.cs > 1)) {
+                            const maxRs = Math.min(m.rs || 1, data.length - r);
+                            const maxCs = Math.min(m.cs || 1, columns.length - cIdx);
+                            let safeRs = 1;
+                            while (safeRs < maxRs) {
+                                const checkRow = explicitMerges[r + safeRs] || {};
+                                if (checkRow[col] && checkRow[col].covered) safeRs++;
+                                else break;
+                            }
+                            let safeCs = 1;
+                            while (safeCs < maxCs) {
+                                const nextCol = columns[cIdx + safeCs];
+                                if (mRow[nextCol] && mRow[nextCol].covered) safeCs++;
+                                else break;
+                            }
+                            if (safeRs > 1 || safeCs > 1) {
+                                cellMap[r][col] = { rs: safeRs, cs: safeCs };
+                                for (let rr = r; rr < r + safeRs; rr++) {
+                                    for (let cc = cIdx; cc < cIdx + safeCs; cc++) {
+                                        if (rr === r && cc === cIdx) continue;
+                                        cellMap[rr][columns[cc]] = null;
+                                    }
+                                }
+                            }
                         }
-                    });
+                    }
                 }
 
                 // 2. Smart horizontal merge per row for repeated status phrases (e.g. "No PB selected")
@@ -1658,7 +2245,7 @@ HTML_UI = r"""<!DOCTYPE html>
                         const col = columns[cIdx];
                         if (!cellMap[r][col] || cellMap[r][col].cs > 1 || cellMap[r][col].rs > 1) { cIdx++; continue; }
                         const val = String(data[r][col] ?? '').trim();
-                        if (val === '' || !isNaN(val) || /code|ase|rse|mpe|remarks/i.test(col)) { cIdx++; continue; }
+                        if (val === '' || !Number.isNaN(parseNumericCell(val)) || /code|ase|rse|mpe|remarks/i.test(col)) { cIdx++; continue; }
 
                         let cs = 1;
                         while (cIdx + cs < columns.length) {
@@ -1683,7 +2270,7 @@ HTML_UI = r"""<!DOCTYPE html>
                     let r = 0;
                     while (r < data.length) {
                         const cellInfo = cellMap[r][col];
-                        if (!cellInfo || cellInfo.rs > 1) { r++; continue; }
+                        if (!cellInfo || cellInfo.rs > 1 || cellInfo.cs > 1) { r++; continue; }
                         const val = String(data[r][col] ?? '').trim();
                         if (val === '') { r++; continue; }
 
@@ -1691,7 +2278,7 @@ HTML_UI = r"""<!DOCTYPE html>
                         let span = 1;
                         while (r + span < data.length) {
                             const nextInfo = cellMap[r + span][col];
-                            if (!nextInfo || nextInfo.rs > 1) break;
+                            if (!nextInfo || nextInfo.rs > 1 || nextInfo.cs > 1) break;
                             const nextVal = String(data[r + span][col] ?? '').trim();
                             const nextParentSig = columns.slice(0, cIdx).map(pCol => String(data[r + span][pCol] ?? '').trim()).join('|');
                             if (nextVal === val && nextParentSig === parentSig) span++;
@@ -1719,7 +2306,7 @@ HTML_UI = r"""<!DOCTYPE html>
                     const al = hs.align || "center";
                     thStyle = `background-color: ${bg}; color: ${fg}; text-align: ${al};`;
                 }
-                html += `<th style="${thStyle}">${col}</th>`;
+                html += `<th style="${thStyle}">${escapeHtml(col)}</th>`;
             });
             html += `</tr></thead><tbody>`;
 
@@ -1727,17 +2314,22 @@ HTML_UI = r"""<!DOCTYPE html>
                 let rowClass = (!retainDesign && row.isRedRow) ? "class='bg-red-row'" : "";
                 html += `<tr ${rowClass}>`;
                 columns.forEach(col => {
-                    let val = row[col] !== undefined ? row[col] : '';
-                    if (isColumnNumeric[col] && val !== '' && !isNaN(val)) totals[col] += parseFloat(val) || 0;
-
                     const info = cellMap[rIdx][col];
                     if (mergeEnabled && info === null) return;
+
+                    let val = row[col] !== undefined ? row[col] : '';
+                    const numParsed = parseNumericCell(val);
+                    if (isColumnNumeric[col] && !Number.isNaN(numParsed)) {
+                        totals[col] += numParsed;
+                    }
 
                     const rsAttr = (mergeEnabled && info && info.rs > 1) ? ` rowspan="${info.rs}"` : '';
                     const csAttr = (mergeEnabled && info && info.cs > 1) ? ` colspan="${info.cs}"` : '';
 
-                    let cellClass = "";
+                    let cellClasses = [];
                     let inlineStyles = [];
+                    const isLongOrRemarks = col.toLowerCase() === 'remarks' || String(val).length > 28;
+                    if (isLongOrRemarks) cellClasses.push('remarks-cell');
 
                     if (retainDesign) {
                         const cs = (row._styles && row._styles[col]) ? row._styles[col] : {};
@@ -1748,23 +2340,25 @@ HTML_UI = r"""<!DOCTYPE html>
                         if (cs.align) inlineStyles.push(`text-align: ${cs.align}`);
                     } else {
                         if (col.toLowerCase().includes('new shelving') || col.toLowerCase() === 'new') {
-                            let num = parseInt(val);
-                            if (num > 0) cellClass = "text-green";
-                            else if (num <= 0) cellClass = "text-red";
+                            if (!Number.isNaN(numParsed)) {
+                                if (numParsed > 0) cellClasses.push("text-green");
+                                else if (numParsed <= 0) cellClasses.push("text-red");
+                            }
                         }
                         if (/no pb selected/i.test(String(val))) {
-                            cellClass = "text-red";
+                            cellClasses.push("text-red");
                         }
                         if (/^(mpe|t\.?code)$/i.test(col) && flaggedCodes.has(String(val).trim().toUpperCase())) {
-                            cellClass = "text-red";
+                            cellClasses.push("text-red");
                         }
                         if (col.toLowerCase() === 'remarks') {
                             inlineStyles.push('text-align: left', 'padding-left: 10px');
                         }
                     }
 
+                    const classStr = cellClasses.length > 0 ? ` class="${cellClasses.join(' ')}"` : '';
                     const styleStr = inlineStyles.length > 0 ? ` style="${inlineStyles.join('; ')};"` : '';
-                    html += `<td${rsAttr}${csAttr} class="${cellClass}"${styleStr}>${val}</td>`;
+                    html += `<td${rsAttr}${csAttr}${classStr}${styleStr}>${escapeHtml(val)}</td>`;
                 });
                 html += `</tr>`;
             });
@@ -1772,9 +2366,14 @@ HTML_UI = r"""<!DOCTYPE html>
             if (showTotalRow) {
                 html += `<tr class="totals-row">`;
                 columns.forEach((col, index) => {
-                    if (index === 0) html += `<td>${region} Total</td>`;
-                    else if (isColumnNumeric[col]) html += `<td>${totals[col]}</td>`;
-                    else html += `<td></td>`;
+                    if (index === 0) {
+                        html += `<td>${escapeHtml(region)} Total</td>`;
+                    } else if (isColumnNumeric[col]) {
+                        const cleanTotal = Number(totals[col].toFixed(2));
+                        html += `<td>${cleanTotal}</td>`;
+                    } else {
+                        html += `<td></td>`;
+                    }
                 });
                 html += `</tr>`;
             }
@@ -1783,7 +2382,7 @@ HTML_UI = r"""<!DOCTYPE html>
                 const labelSpan = Math.min(3, Math.max(1, Math.floor(columns.length / 2)));
                 const detailSpan = Math.max(1, columns.length - labelSpan);
                 notes.forEach(n => {
-                    html += `<tr class="note-row"><td colspan="${labelSpan}">${n.label}</td><td colspan="${detailSpan}" class="note-value">${n.detail}</td></tr>`;
+                    html += `<tr class="note-row"><td colspan="${labelSpan}">${escapeHtml(n.label)}</td><td colspan="${detailSpan}" class="note-value">${escapeHtml(n.detail)}</td></tr>`;
                 });
             }
 
@@ -1807,9 +2406,9 @@ HTML_UI = r"""<!DOCTYPE html>
                 .replace(/\{longDate\}/gi, dateLong);
 
             const finalBody = bodyTemplateHtml
-                .replace(/\{region\}/gi, region)
-                .replace(/\{shortDate\}/gi, dateShort)
-                .replace(/\{longDate\}/gi, dateLong);
+                .replace(/\{region\}/gi, escapeHtml(region))
+                .replace(/\{shortDate\}/gi, escapeHtml(dateShort))
+                .replace(/\{longDate\}/gi, escapeHtml(dateLong));
 
             document.getElementById('emailSubject').innerText = finalSubject;
 
@@ -1848,6 +2447,7 @@ HTML_UI = r"""<!DOCTYPE html>
                     table { border-collapse: collapse; width: auto; border: 1px solid #000000; font-family: ${fontFamily}; font-size: ${tableFontSize}; }
                     th { background-color: #e6005c; color: #ffffff; border: 1px solid #000000; padding: 5px 12px; text-align: center; font-weight: bold; white-space: nowrap; }
                     td { border: 1px solid #000000; padding: 4px 10px; text-align: center; background-color: #fdf6e3; vertical-align: middle; white-space: nowrap; }
+                    td.remarks-cell { white-space: normal; max-width: 280px; }
                     table.excel-retained { border: 1px solid #d1d5db; }
                     table.excel-retained th, table.excel-retained td { border: 1px solid #d1d5db; }
                     .totals-row td { background-color: #ffff00; font-weight: bold; }
@@ -1862,6 +2462,7 @@ HTML_UI = r"""<!DOCTYPE html>
         }
 
         async function openOutlookDraft() {
+            if (isBusy) return;
             const to = document.getElementById('emailTo').value || '';
             const cc = document.getElementById('emailCc').value || '';
             const subject = document.getElementById('emailSubject').innerText || 'Email';
@@ -1872,11 +2473,58 @@ HTML_UI = r"""<!DOCTYPE html>
             const fullHtml = `<!DOCTYPE html><html><head><meta charset="utf-8">${buildEmailStyles(fontFamily, bodyFontSize, tableFontSize)}</head><body>${bodyContent}</body></html>`;
 
             if (window.pywebview && window.pywebview.api) {
-                const res = await window.pywebview.api.open_outlook_draft(to, cc, subject, fullHtml);
-                if (res === "OK") showStatus("Opened draft directly in Microsoft Outlook!");
-                else showStatus(res, true);
+                isBusy = true;
+                try {
+                    const res = await window.pywebview.api.open_outlook_draft(to, cc, subject, fullHtml);
+                    if (res === "OK") showStatus("Opened draft directly in Microsoft Outlook!");
+                    else showStatus(res, true);
+                } finally {
+                    isBusy = false;
+                }
             } else {
                 exportEML();
+            }
+        }
+
+        async function batchOutlookDrafts() {
+            if (isBusy) return;
+            if (!window.pywebview || !window.pywebview.api) {
+                batchExportZip();
+                return;
+            }
+            const regions = Object.keys(tableData);
+            if (regions.length === 0) { showStatus("No data available.", true); return; }
+            const dateShort = document.getElementById('shortDate').value || "";
+            const dateLong = document.getElementById('longDate').value || "";
+            const subjectTemplate = document.getElementById('subjectTemplate').value || "";
+            const bodyTemplateHtml = document.getElementById('bodyEditor').innerHTML || "";
+            const fontFamily = document.getElementById('globalFontFamily')?.value || "Calibri, Arial, sans-serif";
+            const bodyFontSize = document.getElementById('bodyFontSize')?.value || "11pt";
+            const tableFontSize = document.getElementById('tableFontSize')?.value || "10.5pt";
+            const styles = buildEmailStyles(fontFamily, bodyFontSize, tableFontSize);
+
+            const drafts = [];
+            for (const region of regions) {
+                if (!tableData[region] || tableData[region].length === 0) continue;
+                const routing = routingData[region] || { to: "", cc: "" };
+                const finalSubject = subjectTemplate.replace(/\{region\}/gi, region).replace(/\{shortDate\}/gi, dateShort).replace(/\{longDate\}/gi, dateLong);
+                const finalBody = bodyTemplateHtml
+                    .replace(/\{region\}/gi, escapeHtml(region))
+                    .replace(/\{shortDate\}/gi, escapeHtml(dateShort))
+                    .replace(/\{longDate\}/gi, escapeHtml(dateLong));
+                const tableHtml = generateTableHTML(region, fontFamily, tableFontSize);
+                const sigHtml = generateSignatureHTML(fontFamily, bodyFontSize);
+                const fullHtml = `<!DOCTYPE html><html><head><meta charset="utf-8">${styles}</head><body><div style="font-family: ${fontFamily}; font-size: ${bodyFontSize};">${finalBody}<br><br>${tableHtml}${sigHtml}</div></body></html>`;
+                drafts.push({ to: routing.to || "", cc: routing.cc || "", subject: finalSubject, html: fullHtml });
+            }
+            isBusy = true;
+            showStatus(`Opening ${drafts.length} draft(s) in Microsoft Outlook...`);
+            try {
+                const res = await window.pywebview.api.batch_outlook_drafts(JSON.stringify(drafts));
+                if (res.startsWith("OK:")) showStatus(res.slice(3));
+                else showStatus(res, true);
+            } finally {
+                isBusy = false;
             }
         }
 
@@ -1948,7 +2596,7 @@ HTML_UI = r"""<!DOCTYPE html>
             const tableFontSize = document.getElementById('tableFontSize')?.value || "10.5pt";
             const bodyContent = document.getElementById('emailBodyContent').innerHTML;
             const fullHtml = `<!DOCTYPE html><html><head><meta charset="utf-8">${buildEmailStyles(fontFamily, bodyFontSize, tableFontSize)}</head><body>${bodyContent}</body></html>`;
-            const emlContent = [`To: ${to}`, `Cc: ${cc}`, `Subject: ${subject}`, `X-Unsent: 1`, `Content-Type: text/html; charset="utf-8"`, ``, fullHtml].join('\r\n');
+            const emlContent = [`To: ${to}`, `Cc: ${cc}`, `Subject: ${encodeMimeHeader(subject)}`, `X-Unsent: 1`, `MIME-Version: 1.0`, `Content-Type: text/html; charset="utf-8"`, ``, fullHtml].join('\r\n');
             const filename = `${subject.replace(/[^a-z0-9]/gi, '_').substring(0, 150)}.eml`;
 
             if (window.pywebview && window.pywebview.api) {
@@ -1965,11 +2613,67 @@ HTML_UI = r"""<!DOCTYPE html>
         }
 
         async function batchExportZip() {
-        let memoryLoaded = false;
+            if (Object.keys(tableData).length === 0) {
+                showStatus("No data available to export.", true);
+                return;
+            }
+            if (typeof JSZip === 'undefined') {
+                showStatus("JSZip library is not loaded. Check your internet connection.", true);
+                return;
+            }
+            const zip = new JSZip();
+            const dateShort = document.getElementById('shortDate').value || "";
+            const dateLong = document.getElementById('longDate').value || "";
+            const subjectTemplate = document.getElementById('subjectTemplate').value || "";
+            const bodyTemplateHtml = document.getElementById('bodyEditor').innerHTML || "";
+            const fontFamily = document.getElementById('globalFontFamily')?.value || "Calibri, Arial, sans-serif";
+            const bodyFontSize = document.getElementById('bodyFontSize')?.value || "11pt";
+            const tableFontSize = document.getElementById('tableFontSize')?.value || "10.5pt";
+            const emailStyles = buildEmailStyles(fontFamily, bodyFontSize, tableFontSize);
+
+            for (const region in tableData) {
+                const data = tableData[region];
+                if (!data || data.length === 0) continue;
+                const routing = routingData[region] || { to: "", cc: "" };
+                const finalSubject = subjectTemplate
+                    .replace(/\{region\}/gi, region)
+                    .replace(/\{shortDate\}/gi, dateShort)
+                    .replace(/\{longDate\}/gi, dateLong);
+                const finalBody = bodyTemplateHtml
+                    .replace(/\{region\}/gi, escapeHtml(region))
+                    .replace(/\{shortDate\}/gi, escapeHtml(dateShort))
+                    .replace(/\{longDate\}/gi, escapeHtml(dateLong));
+                const tableHtml = generateTableHTML(region, fontFamily, tableFontSize);
+                const sigHtml = generateSignatureHTML(fontFamily, bodyFontSize);
+                const fullHtml = `<!DOCTYPE html><html><head><meta charset="utf-8">${emailStyles}</head><body><div style="font-family: ${fontFamily}; font-size: ${bodyFontSize};">${finalBody}<br><br>${tableHtml}${sigHtml}</div></body></html>`;
+                const emlContent = [
+                    `To: ${routing.to || ''}`,
+                    `Cc: ${routing.cc || ''}`,
+                    `Subject: ${encodeMimeHeader(finalSubject)}`,
+                    `X-Unsent: 1`,
+                    `MIME-Version: 1.0`,
+                    `Content-Type: text/html; charset="utf-8"`,
+                    ``,
+                    fullHtml
+                ].join('\r\n');
+                zip.file(`${finalSubject.replace(/[^a-z0-9]/gi, '_').substring(0, 150)}_${region}.eml`, emlContent);
+            }
+
+            const zipName = `Batch_Emails_${dateShort.replace(/\./g, '_')}.zip`;
+            if (window.pywebview && window.pywebview.api) {
+                const b64 = await zip.generateAsync({ type: "base64" });
+                const res = await window.pywebview.api.save_base64_file(zipName, b64);
+                if (res) showStatus("Saved Batch ZIP file!");
+            } else {
+                const content = await zip.generateAsync({ type: "blob" });
+                const url = URL.createObjectURL(content);
+                const a = document.createElement('a');
+        let desktopMemoryLoaded = false;
 
         async function syncDesktopMemory() {
-            if (memoryLoaded) return;
-            memoryLoaded = true;
+            const hasDesktopApi = Boolean(window.pywebview && window.pywebview.api);
+            if (desktopMemoryLoaded) return;
+            if (hasDesktopApi) desktopMemoryLoaded = true;
             await loadMemoryFromDisk();
             renderEmail();
         }
@@ -1985,8 +2689,8 @@ HTML_UI = r"""<!DOCTYPE html>
         window.addEventListener('pywebviewready', syncDesktopMemory);
         window.onload = function() {
             setTimeout(() => {
-                if (!memoryLoaded) syncDesktopMemory();
-            }, 300);
+                if (!desktopMemoryLoaded) syncDesktopMemory();
+            }, 350);
         };
     </script>
 </body>
@@ -1994,19 +2698,21 @@ HTML_UI = r"""<!DOCTYPE html>
 """
 
 
-def _run_excel_parse_thread(file_path, sheet_name=None):
-    """Run Excel parsing off the UI thread so large files never freeze the window."""
+def _run_excel_parse_thread(file_path, sheet_name, job_id):
+    """Run Excel parsing off the UI thread with job_id protection against stale writes."""
     try:
         parsed = parse_excel_file_smart(file_path, sheet_name)
         if isinstance(parsed, dict):
             parsed["fileName"] = os.path.basename(file_path)
         with PARSE_LOCK:
-            _PARSE_STATE["status"] = "done"
-            _PARSE_STATE["result"] = parsed
+            if _PARSE_STATE["job_id"] == job_id:
+                _PARSE_STATE["status"] = "done"
+                _PARSE_STATE["result"] = parsed
     except Exception as e:
         with PARSE_LOCK:
-            _PARSE_STATE["status"] = "error"
-            _PARSE_STATE["result"] = {"ok": False, "error": f"Excel parse error: {e}"}
+            if _PARSE_STATE["job_id"] == job_id:
+                _PARSE_STATE["status"] = "error"
+                _PARSE_STATE["result"] = {"ok": False, "error": f"Excel parse error: {e}"}
 
 
 # ==============================================================================
@@ -2024,7 +2730,7 @@ class DesktopApi:
         if _WINDOW is None:
             return {"ok": False, "error": "Window not ready."}
         result = _WINDOW.create_file_dialog(
-            webview.OPEN_DIALOG,
+            _get_dialog_mode("OPEN"),
             allow_multiple=False,
             file_types=("Excel Files (*.xlsx;*.xlsm;*.xls)", "All files (*.*)"),
         )
@@ -2033,11 +2739,13 @@ class DesktopApi:
         file_path = result[0] if isinstance(result, (list, tuple)) else result
         _CURRENT_EXCEL_PATH = file_path
         with PARSE_LOCK:
+            _PARSE_STATE["job_id"] += 1
+            job_id = _PARSE_STATE["job_id"]
             _PARSE_STATE["status"] = "running"
             _PARSE_STATE["result"] = None
         threading.Thread(
             target=_run_excel_parse_thread,
-            args=(file_path, None),
+            args=(file_path, None, job_id),
             daemon=True,
         ).start()
         return {"started": True, "fileName": os.path.basename(file_path)}
@@ -2046,11 +2754,13 @@ class DesktopApi:
         if not _CURRENT_EXCEL_PATH or not os.path.exists(_CURRENT_EXCEL_PATH):
             return {"ok": False, "error": "Please select an Excel file first."}
         with PARSE_LOCK:
+            _PARSE_STATE["job_id"] += 1
+            job_id = _PARSE_STATE["job_id"]
             _PARSE_STATE["status"] = "running"
             _PARSE_STATE["result"] = None
         threading.Thread(
             target=_run_excel_parse_thread,
-            args=(_CURRENT_EXCEL_PATH, sheet_name or None),
+            args=(_CURRENT_EXCEL_PATH, sheet_name or None, job_id),
             daemon=True,
         ).start()
         return {"started": True, "fileName": os.path.basename(_CURRENT_EXCEL_PATH)}
@@ -2073,7 +2783,7 @@ class DesktopApi:
         if _WINDOW is None:
             return {"ok": False, "error": "Window not ready."}
         result = _WINDOW.create_file_dialog(
-            webview.OPEN_DIALOG,
+            _get_dialog_mode("OPEN"),
             allow_multiple=False,
             file_types=("Excel Files (*.xlsx;*.xlsm)", "All files (*.*)"),
         )
@@ -2089,24 +2799,30 @@ class DesktopApi:
         if _WINDOW is None or not HAS_OPENPYXL:
             return False
         result = _WINDOW.create_file_dialog(
-            webview.SAVE_DIALOG, save_filename="Demo_Routing_Template.xlsx"
+            _get_dialog_mode("SAVE"), save_filename="Demo_Routing_Template.xlsx"
         )
         if not result:
             return False
         target = result[0] if isinstance(result, (list, tuple)) else result
         wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.title = "RoutingTemplate"
-        ws.append(["RSE", "To", "CC: ZSI", "Fixed CC"])
-        ws.append(["R4", "PSL-(NAL)-Md. Nur-A- Alam", "SBM-(ALM)-Mahabub Alam.", "PSL-(KNH)-Kazi Nurul Hoque; PSL-(MDR)-Masud Rana khan"])
-        ws.append(["A2", "PSL-(MZO)-Md. Zakir Hossain", "SBM-(ALM)-Mahabub Alam.", "PSL-(KNH)-Kazi Nurul Hoque; PSL-(MDR)-Masud Rana khan"])
-        ws.append(["N4", "PSL-(KMO)-Kazi Md. Mostafa", "SBM-(RML)-Noor-Ul Azam Khan Romel", "PSL-(KNH)-Kazi Nurul Hoque"])
-        wb.save(target)
+        try:
+            ws = wb.active
+            ws.title = "RoutingTemplate"
+            ws.append(["RSE", "To", "CC: ZSI", "Fixed CC"])
+            ws.append(["R4", "PSL-(NAL)-Md. Nur-A- Alam", "SBM-(ALM)-Mahabub Alam.", "PSL-(KNH)-Kazi Nurul Hoque; PSL-(MDR)-Masud Rana khan"])
+            ws.append(["A2", "PSL-(MZO)-Md. Zakir Hossain", "SBM-(ALM)-Mahabub Alam.", "PSL-(KNH)-Kazi Nurul Hoque; PSL-(MDR)-Masud Rana khan"])
+            ws.append(["N4", "PSL-(KMO)-Kazi Md. Mostafa", "SBM-(RML)-Noor-Ul Azam Khan Romel", "PSL-(KNH)-Kazi Nurul Hoque"])
+            wb.save(target)
+        finally:
+            try:
+                wb.close()
+            except Exception:
+                pass
         return True
 
     def load_profile(self):
         try:
-            if PROFILE_FILE.exists() and PROFILE_FILE.stat().st_size < 5 * 1024 * 1024:
+            if PROFILE_FILE.exists() and PROFILE_FILE.stat().st_size < 20 * 1024 * 1024:
                 return PROFILE_FILE.read_text(encoding="utf-8")
         except Exception:
             pass
@@ -2126,7 +2842,7 @@ class DesktopApi:
         if _WINDOW is None:
             return False
         result = _WINDOW.create_file_dialog(
-            webview.SAVE_DIALOG, save_filename=default_name
+            _get_dialog_mode("SAVE"), save_filename=default_name
         )
         if result:
             target = result[0] if isinstance(result, (list, tuple)) else result
@@ -2138,7 +2854,7 @@ class DesktopApi:
         if _WINDOW is None:
             return False
         result = _WINDOW.create_file_dialog(
-            webview.SAVE_DIALOG, save_filename=default_name
+            _get_dialog_mode("SAVE"), save_filename=default_name
         )
         if result:
             target = result[0] if isinstance(result, (list, tuple)) else result
@@ -2161,7 +2877,7 @@ class DesktopApi:
                 mail.Display(False)
                 return "OK"
             except Exception as e:
-                return f"Outlook error: {e}"
+                return f"Outlook error (ensure Microsoft Outlook Desktop is open & no popup is blocking it): {e}"
             finally:
                 pythoncom.CoUninitialize()
 
@@ -2174,17 +2890,23 @@ class DesktopApi:
                 drafts = json.loads(drafts_json)
                 outlook = win32com.client.Dispatch("Outlook.Application")
                 count = 0
+                failed = 0
                 for d in drafts:
-                    mail = outlook.CreateItem(0)
-                    mail.To = d.get("to", "")
-                    mail.CC = d.get("cc", "")
-                    mail.Subject = d.get("subject", "")
-                    mail.HTMLBody = d.get("html", "")
-                    mail.Display(False)
-                    count += 1
+                    try:
+                        mail = outlook.CreateItem(0)
+                        mail.To = d.get("to", "")
+                        mail.CC = d.get("cc", "")
+                        mail.Subject = d.get("subject", "")
+                        mail.HTMLBody = d.get("html", "")
+                        mail.Display(False)
+                        count += 1
+                    except Exception:
+                        failed += 1
+                if failed:
+                    return f"OK:Opened {count} drafts in Microsoft Outlook ({failed} failed)."
                 return f"OK:Opened {count} email drafts in Microsoft Outlook!"
             except Exception as e:
-                return f"Outlook batch error: {e}"
+                return f"Outlook batch error (ensure Microsoft Outlook Desktop is open): {e}"
             finally:
                 pythoncom.CoUninitialize()
 
