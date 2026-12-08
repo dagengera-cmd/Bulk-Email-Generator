@@ -26,6 +26,12 @@ except ImportError:
 PROFILE_DIR = Path.home() / ".outlook_email_automator"
 PROFILE_FILE = PROFILE_DIR / "profile.json"
 COM_LOCK = threading.Lock()
+PARSE_LOCK = threading.Lock()
+
+# Keep window and job state outside DesktopApi to avoid pywebview js_api circular-reference hangs
+_WINDOW = None
+_CURRENT_EXCEL_PATH = None
+_PARSE_STATE = {"status": "idle", "result": None}
 
 
 # ==============================================================================
@@ -320,8 +326,8 @@ def parse_excel_com_displayformat(file_path, requested_sheet=None):
             if not raw_rows:
                 return {"ok": False, "error": f"Worksheet '{active_sheet}' is empty."}
 
-            # Fall back to fast openpyxl for very large sheets (>600 rows)
-            if len(raw_rows) > 600:
+            # Fall back to fast openpyxl for large sheets (>250 rows) to prevent COM slowdown
+            if len(raw_rows) > 250:
                 return None
 
             grid = [[_format_cell_val(v) for v in r] for r in raw_rows]
@@ -1486,21 +1492,56 @@ HTML_UI = r"""<!DOCTYPE html>
             }
         }
 
+        async function pollExcelParseJob(btn) {
+            try {
+                while (true) {
+                    await new Promise(r => setTimeout(r, 150));
+                    const state = await window.pywebview.api.get_parse_status();
+                    if (!state || state.status === "running") continue;
+                    if (state.status === "done") {
+                        await applyParsedWorkbookResult(state.result);
+                    } else if (state.status === "error") {
+                        showStatus(state.error || "Failed to parse Excel file.", true);
+                    }
+                    break;
+                }
+            } catch (err) {
+                showStatus("Error checking Excel parse status: " + err, true);
+            } finally {
+                if (btn) btn.innerText = "Choose Excel File";
+                isBusy = false;
+            }
+        }
+
         async function pickExcelFile() {
             if (isBusy) return;
             if (!(window.pywebview && window.pywebview.api && window.pywebview.api.pick_and_parse_excel)) {
-                showStatus("Desktop file picker requires the Windows .exe app.", true);
+                showStatus("Desktop bridge is still initializing. Please wait 1 second and try again.", true);
                 return;
             }
             isBusy = true;
             const btn = document.getElementById('btnPickExcel');
             btn.innerText = "Loading...";
             try {
-                const res = await window.pywebview.api.pick_and_parse_excel();
-                await applyParsedWorkbookResult(res);
+                const startRes = await window.pywebview.api.pick_and_parse_excel();
+                if (!startRes || startRes.cancelled) {
+                    btn.innerText = "Choose Excel File";
+                    isBusy = false;
+                    return;
+                }
+                if (startRes.started) {
+                    if (startRes.fileName) {
+                        document.getElementById('excelFileLabel').innerText = startRes.fileName;
+                    }
+                    showStatus(`Reading '${startRes.fileName || "Excel file"}' in background...`);
+                    pollExcelParseJob(btn);
+                } else {
+                    await applyParsedWorkbookResult(startRes);
+                    btn.innerText = "Choose Excel File";
+                    isBusy = false;
+                }
             } catch (err) {
                 showStatus("Error reading Excel file: " + err, true);
-            } finally {
                 btn.innerText = "Choose Excel File";
                 isBusy = false;
             }
@@ -1511,11 +1552,21 @@ HTML_UI = r"""<!DOCTYPE html>
             const sheetName = document.getElementById('sheetSelect').value;
             if (!(window.pywebview && window.pywebview.api && window.pywebview.api.parse_current_sheet)) return;
             isBusy = true;
-            showStatus(`Loading sheet '${sheetName}'...`);
+            const btn = document.getElementById('btnPickExcel');
+            btn.innerText = "Loading...";
+            showStatus(`Loading sheet '${sheetName}' in background...`);
             try {
-                const res = await window.pywebview.api.parse_current_sheet(sheetName);
-                await applyParsedWorkbookResult(res);
-            } finally {
+                const startRes = await window.pywebview.api.parse_current_sheet(sheetName);
+                if (startRes && startRes.started) {
+                    pollExcelParseJob(btn);
+                } else {
+                    await applyParsedWorkbookResult(startRes);
+                    btn.innerText = "Choose Excel File";
+                    isBusy = false;
+                }
+            } catch (err) {
+                showStatus("Error switching sheet: " + err, true);
+                btn.innerText = "Choose Excel File";
                 isBusy = false;
             }
         }
@@ -1914,64 +1965,28 @@ HTML_UI = r"""<!DOCTYPE html>
         }
 
         async function batchExportZip() {
-            if (Object.keys(tableData).length === 0) { showStatus("No data available to export.", true); return; }
-            const zip = new JSZip();
-            const dateShort = document.getElementById('shortDate').value || "";
-            const dateLong = document.getElementById('longDate').value || "";
-            const subjectTemplate = document.getElementById('subjectTemplate').value || "";
-            const bodyTemplateHtml = document.getElementById('bodyEditor').innerHTML || "";
-            const fontFamily = document.getElementById('globalFontFamily')?.value || "Calibri, Arial, sans-serif";
-            const bodyFontSize = document.getElementById('bodyFontSize')?.value || "11pt";
-            const tableFontSize = document.getElementById('tableFontSize')?.value || "10.5pt";
-            const emailStyles = buildEmailStyles(fontFamily, bodyFontSize, tableFontSize);
+        let memoryLoaded = false;
 
-            for (const region in tableData) {
-                const data = tableData[region];
-                if (!data || data.length === 0) continue;
-                const routing = routingData[region] || { to: "", cc: "" };
-                const finalSubject = subjectTemplate.replace(/\{region\}/gi, region).replace(/\{shortDate\}/gi, dateShort).replace(/\{longDate\}/gi, dateLong);
-                const finalBody = bodyTemplateHtml.replace(/\{region\}/gi, region).replace(/\{shortDate\}/gi, dateShort).replace(/\{longDate\}/gi, dateLong);
-                const tableHtml = generateTableHTML(region, fontFamily, tableFontSize);
-                const sigHtml = generateSignatureHTML(fontFamily, bodyFontSize);
-                const fullHtml = `<!DOCTYPE html><html><head><meta charset="utf-8">${emailStyles}</head><body><div style="font-family: ${fontFamily}; font-size: ${bodyFontSize};">${finalBody}<br><br>${tableHtml}${sigHtml}</div></body></html>`;
-                const emlContent = [`To: ${routing.to || ''}`, `Cc: ${routing.cc || ''}`, `Subject: ${finalSubject}`, `X-Unsent: 1`, `Content-Type: text/html; charset="utf-8"`, ``, fullHtml].join('\r\n');
-                zip.file(`${finalSubject.replace(/[^a-z0-9]/gi, '_').substring(0, 150)}_${region}.eml`, emlContent);
-            }
-
-            const zipName = `Batch_Emails_${dateShort.replace(/\./g, '_')}.zip`;
-            if (window.pywebview && window.pywebview.api) {
-                const b64 = await zip.generateAsync({ type: "base64" });
-                const res = await window.pywebview.api.save_base64_file(zipName, b64);
-                if (res) showStatus("Saved Batch ZIP file!");
-            } else {
-                const content = await zip.generateAsync({ type: "blob" });
-                const url = URL.createObjectURL(content);
-                const a = document.createElement('a');
-                a.href = url; a.download = zipName;
-                document.body.appendChild(a); a.click(); document.body.removeChild(a);
-                URL.revokeObjectURL(url);
-            }
-        }
-
-        function initializeDates() {
-            const today = new Date();
-            const dd = String(today.getDate()).padStart(2, '0');
-            const mm = String(today.getMonth() + 1).padStart(2, '0');
-            const yy = String(today.getFullYear()).slice(-2);
-            document.getElementById('shortDate').value = `${dd}.${mm}.${yy}`;
-            const months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-            document.getElementById('longDate').value = `${today.getDate()} ${months[today.getMonth()]} ${today.getFullYear()}`;
-        }
-
-        async function bootApp() {
-            initializeDates();
+        async function syncDesktopMemory() {
+            if (memoryLoaded) return;
+            memoryLoaded = true;
             await loadMemoryFromDisk();
             renderEmail();
         }
 
-        window.addEventListener('pywebviewready', bootApp);
+        window.addEventListener('DOMContentLoaded', () => {
+            initializeDates();
+            renderEmail();
+            if (window.pywebview && window.pywebview.api) {
+                syncDesktopMemory();
+            }
+        });
+
+        window.addEventListener('pywebviewready', syncDesktopMemory);
         window.onload = function() {
-            setTimeout(() => { if (!window.pywebview) bootApp(); }, 150);
+            setTimeout(() => {
+                if (!memoryLoaded) syncDesktopMemory();
+            }, 300);
         };
     </script>
 </body>
@@ -1979,18 +1994,36 @@ HTML_UI = r"""<!DOCTYPE html>
 """
 
 
+def _run_excel_parse_thread(file_path, sheet_name=None):
+    """Run Excel parsing off the UI thread so large files never freeze the window."""
+    try:
+        parsed = parse_excel_file_smart(file_path, sheet_name)
+        if isinstance(parsed, dict):
+            parsed["fileName"] = os.path.basename(file_path)
+        with PARSE_LOCK:
+            _PARSE_STATE["status"] = "done"
+            _PARSE_STATE["result"] = parsed
+    except Exception as e:
+        with PARSE_LOCK:
+            _PARSE_STATE["status"] = "error"
+            _PARSE_STATE["result"] = {"ok": False, "error": f"Excel parse error: {e}"}
+
+
 # ==============================================================================
 # PYWEBVIEW DESKTOP BRIDGE API
 # ==============================================================================
 class DesktopApi:
-    def __init__(self):
-        self.window = None
-        self.current_excel_path = None
+    """
+    Exposes callable methods to JavaScript.
+    IMPORTANT: Do NOT attach webview.Window instances as attributes on this class,
+    as pywebview introspects public attributes and circular references hang the bridge.
+    """
 
     def pick_and_parse_excel(self):
-        if not self.window:
+        global _CURRENT_EXCEL_PATH
+        if _WINDOW is None:
             return {"ok": False, "error": "Window not ready."}
-        result = self.window.create_file_dialog(
+        result = _WINDOW.create_file_dialog(
             webview.OPEN_DIALOG,
             allow_multiple=False,
             file_types=("Excel Files (*.xlsx;*.xlsm;*.xls)", "All files (*.*)"),
@@ -1998,30 +2031,48 @@ class DesktopApi:
         if not result:
             return {"cancelled": True}
         file_path = result[0] if isinstance(result, (list, tuple)) else result
-        self.current_excel_path = file_path
-        try:
-            parsed = parse_excel_file_smart(file_path, None)
-            if isinstance(parsed, dict):
-                parsed["fileName"] = os.path.basename(file_path)
-            return parsed
-        except Exception as e:
-            return {"ok": False, "error": f"Excel parse error: {e}"}
+        _CURRENT_EXCEL_PATH = file_path
+        with PARSE_LOCK:
+            _PARSE_STATE["status"] = "running"
+            _PARSE_STATE["result"] = None
+        threading.Thread(
+            target=_run_excel_parse_thread,
+            args=(file_path, None),
+            daemon=True,
+        ).start()
+        return {"started": True, "fileName": os.path.basename(file_path)}
 
     def parse_current_sheet(self, sheet_name=""):
-        if not self.current_excel_path or not os.path.exists(self.current_excel_path):
+        if not _CURRENT_EXCEL_PATH or not os.path.exists(_CURRENT_EXCEL_PATH):
             return {"ok": False, "error": "Please select an Excel file first."}
-        try:
-            parsed = parse_excel_file_smart(self.current_excel_path, sheet_name or None)
-            if isinstance(parsed, dict):
-                parsed["fileName"] = os.path.basename(self.current_excel_path)
-            return parsed
-        except Exception as e:
-            return {"ok": False, "error": f"Excel parse error: {e}"}
+        with PARSE_LOCK:
+            _PARSE_STATE["status"] = "running"
+            _PARSE_STATE["result"] = None
+        threading.Thread(
+            target=_run_excel_parse_thread,
+            args=(_CURRENT_EXCEL_PATH, sheet_name or None),
+            daemon=True,
+        ).start()
+        return {"started": True, "fileName": os.path.basename(_CURRENT_EXCEL_PATH)}
+
+    def get_parse_status(self):
+        with PARSE_LOCK:
+            status = _PARSE_STATE["status"]
+            if status == "running":
+                return {"status": "running"}
+            res = _PARSE_STATE["result"]
+            _PARSE_STATE["status"] = "idle"
+            _PARSE_STATE["result"] = None
+            if status == "done":
+                return {"status": "done", "result": res}
+            if status == "error":
+                return {"status": "error", "error": (res or {}).get("error", "Unknown error")}
+            return {"status": "idle"}
 
     def pick_and_parse_routing(self):
-        if not self.window:
+        if _WINDOW is None:
             return {"ok": False, "error": "Window not ready."}
-        result = self.window.create_file_dialog(
+        result = _WINDOW.create_file_dialog(
             webview.OPEN_DIALOG,
             allow_multiple=False,
             file_types=("Excel Files (*.xlsx;*.xlsm)", "All files (*.*)"),
@@ -2035,9 +2086,9 @@ class DesktopApi:
             return {"ok": False, "error": f"Routing parse error: {e}"}
 
     def save_demo_routing(self):
-        if not self.window or not HAS_OPENPYXL:
+        if _WINDOW is None or not HAS_OPENPYXL:
             return False
-        result = self.window.create_file_dialog(
+        result = _WINDOW.create_file_dialog(
             webview.SAVE_DIALOG, save_filename="Demo_Routing_Template.xlsx"
         )
         if not result:
@@ -2055,7 +2106,7 @@ class DesktopApi:
 
     def load_profile(self):
         try:
-            if PROFILE_FILE.exists():
+            if PROFILE_FILE.exists() and PROFILE_FILE.stat().st_size < 5 * 1024 * 1024:
                 return PROFILE_FILE.read_text(encoding="utf-8")
         except Exception:
             pass
@@ -2072,9 +2123,9 @@ class DesktopApi:
             return str(e)
 
     def save_text_file(self, default_name, text_content):
-        if not self.window:
+        if _WINDOW is None:
             return False
-        result = self.window.create_file_dialog(
+        result = _WINDOW.create_file_dialog(
             webview.SAVE_DIALOG, save_filename=default_name
         )
         if result:
@@ -2084,9 +2135,9 @@ class DesktopApi:
         return False
 
     def save_base64_file(self, default_name, b64_data):
-        if not self.window:
+        if _WINDOW is None:
             return False
-        result = self.window.create_file_dialog(
+        result = _WINDOW.create_file_dialog(
             webview.SAVE_DIALOG, save_filename=default_name
         )
         if result:
@@ -2139,8 +2190,9 @@ class DesktopApi:
 
 
 def main():
+    global _WINDOW
     api = DesktopApi()
-    window = webview.create_window(
+    _WINDOW = webview.create_window(
         "Outlook Email Automator - Windows Desktop Edition",
         html=HTML_UI,
         js_api=api,
@@ -2148,7 +2200,6 @@ def main():
         height=880,
         min_size=(1024, 680),
     )
-    api.window = window
     webview.start()
 
 
