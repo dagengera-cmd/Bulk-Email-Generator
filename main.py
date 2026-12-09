@@ -606,7 +606,7 @@ HTML_UI = r"""<!DOCTYPE html>
                     <div class="grid-2" style="padding-top:2px;">
                         <label class="chk-label">
                             <input type="checkbox" id="mergeGroupCells" checked onchange="onSettingChange()">
-                            <span>Merge repeated cells</span>
+                            <span>Respect Excel merged cells</span>
                         </label>
                         <label class="chk-label">
                             <input type="checkbox" id="showTotalRow" checked onchange="onSettingChange()">
@@ -1420,59 +1420,6 @@ HTML_UI = r"""<!DOCTYPE html>
                     }
                 }
 
-                for (let r = 0; r < data.length; r++) {
-                    let cIdx = 0;
-                    while (cIdx < columns.length) {
-                        const col = columns[cIdx];
-                        if (!cellMap[r][col] || cellMap[r][col].cs > 1 || cellMap[r][col].rs > 1) { cIdx++; continue; }
-                        const val = String(data[r][col] ?? '').trim();
-                        if (val === '' || !Number.isNaN(parseNumericCell(val)) || /code|ase|rse|mpe|remarks/i.test(col)) { cIdx++; continue; }
-
-                        let cs = 1;
-                        while (cIdx + cs < columns.length) {
-                            const nextCol = columns[cIdx + cs];
-                            if (!cellMap[r][nextCol] || cellMap[r][nextCol].cs > 1 || cellMap[r][nextCol].rs > 1) break;
-                            const nextVal = String(data[r][nextCol] ?? '').trim();
-                            if (nextVal === val) cs++;
-                            else break;
-                        }
-                        if (cs > 1) {
-                            cellMap[r][col].cs = cs;
-                            for (let k = 1; k < cs; k++) cellMap[r][columns[cIdx + k]] = null;
-                        }
-                        cIdx += cs;
-                    }
-                }
-
-                const hierarchyCols = new Set(['rse', 'region', 'ase', 'specialty', 'speciality', 'zone', 'territory']);
-                columns.forEach((col, cIdx) => {
-                    if (!hierarchyCols.has(col.toLowerCase())) return;
-                    let r = 0;
-                    while (r < data.length) {
-                        const cellInfo = cellMap[r][col];
-                        if (!cellInfo || cellInfo.rs > 1 || cellInfo.cs > 1) { r++; continue; }
-                        const val = String(data[r][col] ?? '').trim();
-                        if (val === '') { r++; continue; }
-
-                        const parentSig = columns.slice(0, cIdx).map(pCol => String(data[r][pCol] ?? '').trim()).join('|');
-                        let span = 1;
-                        while (r + span < data.length) {
-                            const nextInfo = cellMap[r + span][col];
-                            if (!nextInfo || nextInfo.rs > 1 || nextInfo.cs > 1) break;
-                            const nextVal = String(data[r + span][col] ?? '').trim();
-                            const nextParentSig = columns.slice(0, cIdx).map(pCol => String(data[r + span][pCol] ?? '').trim()).join('|');
-                            if (nextVal === val && nextParentSig === parentSig) span++;
-                            else break;
-                        }
-                        if (span > 1) {
-                            cellMap[r][col].rs = span;
-                            for (let k = 1; k < span; k++) {
-                                cellMap[r + k][col] = null;
-                            }
-                        }
-                        r += span;
-                    }
-                });
             }
 
             const tableCls = retainDesign ? "email-table excel-retained" : "email-table";
