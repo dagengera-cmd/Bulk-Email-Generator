@@ -483,9 +483,9 @@ HTML_UI = r"""<!DOCTYPE html>
             white-space: normal;
             max-width: 280px;
         }
-        .email-table.excel-retained { border: 1px solid #d1d5db; }
+        .email-table.excel-retained { border: 1px solid #000000; }
         .email-table.excel-retained th,
-        .email-table.excel-retained td { border: 1px solid #d1d5db; }
+        .email-table.excel-retained td { border: 1px solid #000000; }
         .email-table .totals-row td { background-color: #ffff00; font-weight: bold; }
         .email-table .note-row td { background-color: #ffff00; font-weight: bold; }
         .email-table .note-row td.note-value {
@@ -1432,6 +1432,11 @@ HTML_UI = r"""<!DOCTYPE html>
                     const fg = hs.color || "#000000";
                     const al = hs.align || "center";
                     thStyle = `background-color: ${bg}; color: ${fg}; text-align: ${al};`;
+                    if (hs.bold) thStyle += ' font-weight:bold;';
+                    if (hs.italic) thStyle += ' font-style:italic;';
+                    if (hs.fontName) thStyle += ` font-family:'${String(hs.fontName).replace(/['\\]/g, '')}';`;
+                    if (hs.fontSize) thStyle += ` font-size:${hs.fontSize}pt;`;
+                    if (hs.widthPx) thStyle += ` width:${hs.widthPx}px; min-width:${hs.widthPx}px;`;
                 }
                 html += `<th style="${thStyle}">${escapeHtml(col)}</th>`;
             });
@@ -1439,7 +1444,8 @@ HTML_UI = r"""<!DOCTYPE html>
 
             data.forEach((row, rIdx) => {
                 let rowClass = (!retainDesign && row.isRedRow) ? "class='bg-red-row'" : "";
-                html += `<tr ${rowClass}>`;
+                const rowHeightStyle = (retainDesign && row._rowHeightPx) ? ` style="height:${row._rowHeightPx}px;"` : "";
+                html += `<tr ${rowClass}${rowHeightStyle}>`;
                 columns.forEach(col => {
                     const info = cellMap[rIdx][col];
                     if (mergeEnabled && info === null) return;
@@ -1460,11 +1466,29 @@ HTML_UI = r"""<!DOCTYPE html>
 
                     if (retainDesign) {
                         const cs = (row._styles && row._styles[col]) ? row._styles[col] : {};
-                        inlineStyles.push(`background-color: ${cs.bg || '#ffffff'}`);
-                        inlineStyles.push(`color: ${cs.color || '#000000'}`);
+                        if (cs.bg) inlineStyles.push(`background-color: ${cs.bg}`);
+                        if (cs.color) inlineStyles.push(`color: ${cs.color}`);
                         if (cs.bold) inlineStyles.push(`font-weight: bold`);
                         if (cs.italic) inlineStyles.push(`font-style: italic`);
+                        if (cs.underline) inlineStyles.push(`text-decoration: underline`);
+                        if (cs.strike) inlineStyles.push(`text-decoration: line-through`);
                         if (cs.align) inlineStyles.push(`text-align: ${cs.align}`);
+                        if (cs.vertical) inlineStyles.push(`vertical-align: ${cs.vertical}`);
+                        if (cs.fontName) inlineStyles.push(`font-family: '${String(cs.fontName).replace(/['\\]/g, '')}'`);
+                        if (cs.fontSize) inlineStyles.push(`font-size: ${cs.fontSize}pt`);
+                        if (cs.widthPx) inlineStyles.push(`width: ${cs.widthPx}px; min-width:${cs.widthPx}px`);
+                        if (cs.wrap === false) inlineStyles.push('white-space: nowrap');
+                        if (cs.indent) inlineStyles.push(`padding-left: ${Math.min(8, Number(cs.indent)) * 8}px`);
+                        if (cs.borders) {
+                            ['top','right','bottom','left'].forEach(side => {
+                                const b = cs.borders[side];
+                                if (b && b.style) {
+                                    const widths = {hair: '1px', thin: '1px', dotted: '1px', dashed: '1px', dashDot: '1px', dashDotDot: '1px', medium: '2px', mediumDashed: '2px', mediumDashDot: '2px', mediumDashDotDot: '2px', slantDashDot: '2px', thick: '3px', double: '3px'};
+                                    const line = b.style === 'double' ? 'double' : (b.style.toLowerCase().includes('dot') ? 'dotted' : (b.style.toLowerCase().includes('dash') ? 'dashed' : 'solid'));
+                                    inlineStyles.push(`border-${side}: ${widths[b.style] || '1px'} ${line} ${b.color || '#000000'}`);
+                                }
+                            });
+                        }
                     } else {
                         if (col.toLowerCase().includes('new shelving') || col.toLowerCase() === 'new') {
                             if (!Number.isNaN(numParsed)) {
@@ -2023,7 +2047,7 @@ def _format_cell_value(val, number_format=""):
 
 
 def _extract_cell_style_openpyxl(cell, theme_colors):
-    """Extract fill, font color, bold, italic, and horizontal alignment from an openpyxl cell."""
+    """Extract the Excel cell appearance needed to reproduce it in HTML email."""
     style = {}
     try:
         fill = cell.fill
@@ -2042,20 +2066,41 @@ def _extract_cell_style_openpyxl(cell, theme_colors):
             fg = _resolve_openpyxl_color(font.color, theme_colors, is_fill=False)
             if fg:
                 style["color"] = fg
-            if font.bold:
-                style["bold"] = True
-            if font.italic:
-                style["italic"] = True
+            if font.bold: style["bold"] = True
+            if font.italic: style["italic"] = True
+            if font.underline: style["underline"] = True
+            if font.strike: style["strike"] = True
+            if font.name: style["fontName"] = font.name
+            if font.sz: style["fontSize"] = float(font.sz)
     except Exception:
         pass
 
     try:
         align = cell.alignment
-        if align and align.horizontal in ("left", "center", "right"):
-            style["align"] = align.horizontal
+        if align:
+            if align.horizontal in ("left", "center", "right", "justify", "distributed"):
+                style["align"] = align.horizontal
+            if align.vertical in ("top", "center", "bottom"):
+                style["vertical"] = "middle" if align.vertical == "center" else align.vertical
+            if align.wrap_text is not None:
+                style["wrap"] = bool(align.wrap_text)
+            if align.indent:
+                style["indent"] = int(align.indent)
     except Exception:
         pass
 
+    try:
+        border_data = {}
+        for side_name in ("top", "right", "bottom", "left"):
+            side = getattr(cell.border, side_name, None)
+            if not side or not side.style:
+                continue
+            color = _resolve_openpyxl_color(side.color, theme_colors, is_fill=False) if side.color else None
+            border_data[side_name] = {"style": str(side.style), "color": color or "#000000"}
+        if border_data:
+            style["borders"] = border_data
+    except Exception:
+        pass
     return style
 
 
@@ -2146,11 +2191,7 @@ def _build_structured_regions(grid, styles_grid, raw_merges, active_sheet):
         orig_c = valid_col_indices[i]
         st = styles_grid[header_row_idx][orig_c] if orig_c < len(styles_grid[header_row_idx]) else {}
         if st:
-            base_header_styles[col_name] = {
-                "bg": st.get("bg", "#ffffff"),
-                "color": st.get("color", "#000000"),
-                "align": st.get("align", "center"),
-            }
+            base_header_styles[col_name] = dict(st)
 
     table_data = {}
     region_notes = {}
@@ -2268,6 +2309,9 @@ def _build_structured_regions(grid, styles_grid, raw_merges, active_sheet):
         remarks_lower = str(row_obj.get("Remarks", "")).lower()
         row_obj["isRedRow"] = ("0 steps" in remarks_lower) or ("immediate attention" in remarks_lower)
         row_obj["_styles"] = row_styles
+        if row_styles:
+            first_style = next(iter(row_styles.values()), {})
+            row_obj["_rowHeightPx"] = first_style.get("rowHeightPx")
 
         table_data.setdefault(region_val, []).append(row_obj)
         region_explicit_merges.setdefault(region_val, []).append(row_merge_map)
@@ -2330,10 +2374,25 @@ def _enhance_styles_with_com(file_path, sheet_name, styles_grid, max_r, max_c):
                         fg = _ole_color_to_hex(df.Font.Color)
                         if fg:
                             st["color"] = fg
-                        if df.Font.Bold:
-                            st["bold"] = True
-                        if df.Font.Italic:
-                            st["italic"] = True
+                        st["bold"] = bool(df.Font.Bold)
+                        st["italic"] = bool(df.Font.Italic)
+                        try:
+                            st["fontName"] = str(df.Font.Name)
+                            st["fontSize"] = float(df.Font.Size)
+                        except Exception:
+                            pass
+                        try:
+                            for side_name, edge in (("left", 7), ("top", 8), ("bottom", 9), ("right", 10)):
+                                border = df.Borders(edge)
+                                line_style = int(border.LineStyle)
+                                if line_style not in (-4142, 0):
+                                    weight = int(border.Weight)
+                                    css_style = "double" if line_style == -4119 else ("dashed" if line_style in ( -4115, -4118) else "solid")
+                                    width_style = "thick" if weight >= 4 else ("medium" if weight == 2 else "thin")
+                                    edge_color = _ole_color_to_hex(border.Color) or "#000000"
+                                    st.setdefault("borders", {})[side_name] = {"style": width_style if css_style == "solid" else css_style, "color": edge_color}
+                        except Exception:
+                            pass
                     except Exception:
                         pass
             return True
@@ -2518,7 +2577,21 @@ def parse_excel_file_smart(file_path, sheet_name=None):
             for c in range(1, max_c + 1):
                 cell = ws.cell(row=r, column=c)
                 row_vals.append(_format_cell_value(cell.value, cell.number_format))
-                row_styles.append(_extract_cell_style_openpyxl(cell, theme_colors))
+                cell_style = _extract_cell_style_openpyxl(cell, theme_colors)
+                try:
+                    col_width = ws.column_dimensions[cell.column_letter].width
+                    if col_width:
+                        cell_style["widthPx"] = max(24, round(float(col_width) * 7 + 5))
+                except Exception:
+                    pass
+                row_styles.append(cell_style)
+            try:
+                row_height = ws.row_dimensions[r].height
+                if row_height and row_styles:
+                    for style_item in row_styles:
+                        style_item["rowHeightPx"] = round(float(row_height) * 4 / 3)
+            except Exception:
+                pass
             grid.append(row_vals)
             styles_grid.append(row_styles)
 
