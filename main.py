@@ -1,10 +1,12 @@
 import base64
+import colorsys
 import datetime
 import io
 import json
 import os
 import re
 import threading
+import zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 import webview
@@ -44,772 +46,7 @@ def _get_dialog_mode(kind):
 
 
 # ==============================================================================
-# COLOR & FORMATTING HELPERS
-# ==============================================================================
-def _bgr_int_to_hex(color_val):
-    """Convert Excel COM BGR color integer (e.g. 0x00784E1F) to #RRGGBB."""
-    if color_val is None:
-        return None
-    try:
-        ci = int(color_val)
-        if ci < 0:
-            return None
-        r = ci & 0xFF
-        g = (ci >> 8) & 0xFF
-        b = (ci >> 16) & 0xFF
-        return f"#{r:02X}{g:02X}{b:02X}"
-    except Exception:
-        return None
-
-
-def _format_cell_val(raw_val):
-    """Normalize cell values cleanly for display (including Excel dates & floats)."""
-    if raw_val is None:
-        return ""
-    if isinstance(raw_val, (datetime.datetime, datetime.date)):
-        return raw_val.strftime("%d-%b-%Y").lstrip("0")
-    if isinstance(raw_val, float):
-        if raw_val.is_integer():
-            return str(int(raw_val))
-        return f"{raw_val:.4f}".rstrip("0").rstrip(".")
-    return str(raw_val).strip()
-
-
-def is_dark_hex(hex_color):
-    """Return True if a #RRGGBB color is dark enough to need white text."""
-    if not hex_color or not isinstance(hex_color, str):
-        return False
-    h = hex_color.lstrip("#")
-    if len(h) != 6:
-        return False
-    try:
-        r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
-        luminance = (0.299 * r + 0.587 * g + 0.114 * b)
-        return luminance < 140
-    except Exception:
-        return False
-
-
-def _apply_tint(hex_color, tint):
-    """Apply Office OpenXML tint (-1.0 to 1.0) to a #RRGGBB hex color."""
-    if not hex_color or not tint:
-        return hex_color
-    h = hex_color.lstrip("#")
-    if len(h) != 6:
-        return hex_color
-    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
-
-    def adj(c):
-        if tint > 0:
-            return int(round(c + (255 - c) * tint))
-        return int(round(c * (1.0 + tint)))
-
-    return f"#{max(0, min(255, adj(r))):02X}{max(0, min(255, adj(g))):02X}{max(0, min(255, adj(b))):02X}"
-
-
-def extract_theme_palette(wb):
-    """Extract the workbook's actual Office theme color palette (fallback to Office default)."""
-    default_palette = [
-        "#FFFFFF", "#000000", "#E7E6E6", "#44546A",
-        "#4472C4", "#ED7D31", "#A5A5A5", "#FFC000",
-        "#5B9BD5", "#70AD47", "#0563C1", "#954F72",
-    ]
-    try:
-        theme_xml = getattr(wb, "loaded_theme", None)
-        if not theme_xml:
-            return default_palette
-        root = ET.fromstring(theme_xml)
-        ns = {"a": "http://schemas.openxmlformats.org/drawingml/2006/main"}
-        clr_scheme = root.find(".//a:clrScheme", ns)
-        if clr_scheme is None:
-            return default_palette
-        order = [
-            "lt1", "dk1", "lt2", "dk2",
-            "accent1", "accent2", "accent3", "accent4",
-            "accent5", "accent6", "hlink", "folHlink",
-        ]
-        palette = []
-        for idx, tag in enumerate(order):
-            el = clr_scheme.find(f"a:{tag}", ns)
-            hex_val = default_palette[idx]
-            if el is not None:
-                srgb = el.find("a:srgbClr", ns)
-                sys_clr = el.find("a:sysClr", ns)
-                if srgb is not None and srgb.attrib.get("val"):
-                    hex_val = "#" + srgb.attrib["val"].upper()
-                elif sys_clr is not None and sys_clr.attrib.get("lastClr"):
-                    hex_val = "#" + sys_clr.attrib["lastClr"].upper()
-            palette.append(hex_val)
-        return palette
-    except Exception:
-        return default_palette
-
-
-def openpyxl_color_to_hex(color_obj, theme_palette):
-    """Resolve an openpyxl Color object (rgb, theme+tint, or indexed) to #RRGGBB."""
-    if color_obj is None:
-        return None
-    ctype = getattr(color_obj, "type", None)
-    if ctype == "rgb":
-        rgb = str(color_obj.rgb or "")
-        if len(rgb) == 8:
-            if rgb.startswith("00"):
-                return None
-            rgb = rgb[2:]
-        if re.fullmatch(r"[0-9A-Fa-f]{6}", rgb):
-            return "#" + rgb.upper()
-    elif ctype == "theme":
-        t_idx = getattr(color_obj, "theme", None)
-        if isinstance(t_idx, int) and 0 <= t_idx < len(theme_palette):
-            base = theme_palette[t_idx]
-            tint = getattr(color_obj, "tint", 0.0) or 0.0
-            return _apply_tint(base, tint)
-    elif ctype == "indexed":
-        idx = getattr(color_obj, "indexed", None)
-        if isinstance(idx, int) and 0 <= idx < len(COLOR_INDEX):
-            raw = COLOR_INDEX[idx]
-            if len(raw) == 8:
-                raw = raw[2:]
-            if re.fullmatch(r"[0-9A-Fa-f]{6}", raw):
-                return "#" + raw.upper()
-    return None
-
-
-def build_cf_lookup(ws, theme_palette):
-    """Parse openpyxl Conditional Formatting rules (cellIs / containsText / between) for fallback mode."""
-    entries = []
-    try:
-        for cf in ws.conditional_formatting:
-            ranges = list(cf.sqref.ranges)
-            for rule in cf.rules:
-                dxf = getattr(rule, "dxf", None)
-                if dxf is None:
-                    continue
-                st = {}
-                if dxf.fill:
-                    # Excel stores solid CF fills in bgColor (or fgColor depending on version)
-                    bg = (
-                        openpyxl_color_to_hex(getattr(dxf.fill, "fgColor", None), theme_palette)
-                        or openpyxl_color_to_hex(getattr(dxf.fill, "bgColor", None), theme_palette)
-                    )
-                    if bg:
-                        st["bg"] = bg
-                if dxf.font:
-                    fg = openpyxl_color_to_hex(dxf.font.color, theme_palette)
-                    if fg:
-                        st["color"] = fg
-                    if dxf.font.bold:
-                        st["bold"] = True
-                    if dxf.font.italic:
-                        st["italic"] = True
-                if not st:
-                    continue
-                entries.append({
-                    "ranges": ranges,
-                    "type": getattr(rule, "type", ""),
-                    "operator": getattr(rule, "operator", ""),
-                    "formula": list(getattr(rule, "formula", []) or []),
-                    "text": getattr(rule, "text", None),
-                    "style": st,
-                })
-    except Exception:
-        pass
-    return entries
-
-
-def _matches_cf_rule(entry, raw_val, str_val):
-    rtype = entry["type"]
-    op = entry["operator"]
-    formulas = entry["formula"]
-    if rtype == "containsText" and entry["text"]:
-        return str(entry["text"]).lower() in str_val.lower()
-    if rtype == "cellIs" and formulas:
-        target = str(formulas[0]).strip().strip('"')
-        if op == "equal":
-            if str_val.lower() == target.lower():
-                return True
-            try:
-                return float(raw_val) == float(target)
-            except Exception:
-                return False
-        try:
-            num_val = float(raw_val)
-            num_t = float(target)
-            if op == "lessThan":
-                return num_val < num_t
-            if op == "lessThanOrEqual":
-                return num_val <= num_t
-            if op == "greaterThan":
-                return num_val > num_t
-            if op == "greaterThanOrEqual":
-                return num_val >= num_t
-            if op == "notEqual":
-                return num_val != num_t
-            if op in ("between", "notBetween") and len(formulas) >= 2:
-                num_t2 = float(str(formulas[1]).strip().strip('"'))
-                lo, hi = min(num_t, num_t2), max(num_t, num_t2)
-                in_b = lo <= num_val <= hi
-                return in_b if op == "between" else (not in_b)
-        except Exception:
-            return False
-    return False
-
-
-def extract_cell_style_openpyxl(cell, row_num, col_num, raw_val, str_val, theme_palette, cf_entries):
-    """Extract fill, font color, bold, italic, and alignment from an openpyxl cell + CF rules."""
-    st = {}
-    fill = getattr(cell, "fill", None)
-    if fill and fill.fill_type and fill.fill_type != "none":
-        bg = openpyxl_color_to_hex(fill.fgColor, theme_palette)
-        if bg:
-            st["bg"] = bg
-
-    font = getattr(cell, "font", None)
-    if font:
-        fg = openpyxl_color_to_hex(font.color, theme_palette)
-        if fg:
-            st["color"] = fg
-        if font.bold:
-            st["bold"] = True
-        if font.italic:
-            st["italic"] = True
-
-    align = getattr(cell, "alignment", None)
-    if align and align.horizontal in ("left", "center", "right"):
-        st["align"] = align.horizontal
-
-    for entry in cf_entries:
-        in_range = any(
-            rng.min_row <= row_num <= rng.max_row and rng.min_col <= col_num <= rng.max_col
-            for rng in entry["ranges"]
-        )
-        if in_range and _matches_cf_rule(entry, raw_val, str_val):
-            st.update(entry["style"])
-
-    return st if st else None
-
-
-# ==============================================================================
-# NATIVE EXCEL DISPLAYFORMAT ENGINE (EXACT ON-SCREEN COLORS & CONDITIONAL FORMATS)
-# ==============================================================================
-def parse_excel_com_displayformat(file_path, requested_sheet=None):
-    """
-    Opens the Excel file silently in an isolated Excel COM instance (DispatchEx)
-    and reads cell.DisplayFormat for the exact on-screen fill, font color, bold,
-    italic, alignment, and 2D merges — automatically capturing ALL Conditional
-    Formatting formulas, Office themes, and Excel Table styles.
-    """
-    if not HAS_WIN32COM:
-        return None
-
-    is_legacy_xls = str(file_path).lower().endswith(".xls")
-    max_com_rows = 600 if is_legacy_xls else 250
-
-    with COM_LOCK:
-        pythoncom.CoInitialize()
-        excel = None
-        wb = None
-        try:
-            excel = win32com.client.DispatchEx("Excel.Application")
-            excel.Visible = False
-            excel.DisplayAlerts = False
-            excel.ScreenUpdating = False
-            try:
-                excel.AskToUpdateLinks = False
-                excel.EnableEvents = False
-            except Exception:
-                pass
-
-            wb = excel.Workbooks.Open(
-                os.path.abspath(file_path),
-                UpdateLinks=0,
-                ReadOnly=True,
-                Password="",
-                IgnoreReadOnlyRecommended=True,
-            )
-            sheet_names = [s.Name for s in wb.Worksheets]
-            if not sheet_names:
-                return {"ok": False, "error": "Workbook contains no sheets."}
-
-            active_sheet = requested_sheet if (requested_sheet in sheet_names) else sheet_names[0]
-            ws = wb.Worksheets(active_sheet)
-            used = ws.UsedRange
-            if used is None:
-                return {"ok": False, "error": f"Worksheet '{active_sheet}' is empty."}
-
-            start_r = used.Row
-            start_c = used.Column
-            raw_matrix = used.Value
-            if raw_matrix is None:
-                return {"ok": False, "error": f"Worksheet '{active_sheet}' is empty."}
-            if not isinstance(raw_matrix, tuple):
-                raw_matrix = ((raw_matrix,),)
-            elif raw_matrix and not isinstance(raw_matrix[0], tuple):
-                raw_matrix = (raw_matrix,)
-
-            raw_rows = list(raw_matrix)
-            while raw_rows and all(v is None or str(v).strip() == "" for v in raw_rows[-1]):
-                raw_rows.pop()
-            if not raw_rows:
-                return {"ok": False, "error": f"Worksheet '{active_sheet}' is empty."}
-
-            # Fall back to fast openpyxl for large .xlsx sheets to keep loading instant
-            if len(raw_rows) > max_com_rows:
-                return None
-
-            grid = [[_format_cell_val(v) for v in r] for r in raw_rows]
-            num_rows = len(grid)
-            num_cols = len(grid[0])
-
-            header_row_idx = -1
-            header_cols = []
-            for r in range(num_rows):
-                rse_idx = next((i for i, v in enumerate(grid[r]) if re.match(r"^(rse|region)$", v, re.I)), -1)
-                if rse_idx != -1 and sum(1 for v in grid[r] if v != "") >= 2:
-                    header_row_idx = r
-                    header_cols = [{"name": v, "idx": idx} for idx, v in enumerate(grid[r]) if v != ""]
-                    break
-
-            if header_row_idx == -1:
-                return {"ok": False, "error": "Could not find an 'RSE' or 'Region' header column in this sheet."}
-
-            # Detect whether the used range has any merged cells at all (saves thousands of COM calls)
-            try:
-                sheet_has_merges = (used.MergeCells is not False)
-            except Exception:
-                sheet_has_merges = True
-
-            active_col_indices = sorted({h["idx"] for h in header_cols})
-            style_grid = [[None] * num_cols for _ in range(num_rows)]
-            merge_master = {}
-            merge_covered = set()
-            seen_merge_addrs = set()
-            align_map = {-4131: "left", -4108: "center", -4152: "right"}
-
-            for r in range(header_row_idx, num_rows):
-                if all(grid[r][c] == "" for c in range(num_cols)):
-                    continue
-                excel_r = start_r + r
-                for c in active_col_indices:
-                    key = f"{r}:{c}"
-                    if key in merge_covered:
-                        continue
-                    excel_c = start_c + c
-                    try:
-                        cell = ws.Cells(excel_r, excel_c)
-
-                        # Preserve exact formatted text (e.g. percentages/dates) unless Excel shows ###
-                        raw_v = raw_rows[r][c]
-                        if isinstance(raw_v, (datetime.datetime, datetime.date, float)):
-                            disp_txt = str(cell.Text or "").strip()
-                            if disp_txt and not set(disp_txt).issubset({"#"}):
-                                grid[r][c] = disp_txt
-
-                        top_rs, top_cs = 1, 1
-                        if sheet_has_merges and cell.MergeCells:
-                            ma = cell.MergeArea
-                            addr = ma.Address
-                            if addr not in seen_merge_addrs:
-                                seen_merge_addrs.add(addr)
-                                top_r = ma.Row - start_r
-                                left_c = ma.Column - start_c
-                                top_rs = ma.Rows.Count
-                                top_cs = ma.Columns.Count
-                                if 0 <= top_r < num_rows and 0 <= left_c < num_cols:
-                                    top_val = grid[top_r][left_c]
-                                    if top_rs > 1 or top_cs > 1:
-                                        merge_master[f"{top_r}:{left_c}"] = {"rs": top_rs, "cs": top_cs}
-                                    for rr in range(top_r, min(top_r + top_rs, num_rows)):
-                                        for cc in range(left_c, min(left_c + top_cs, num_cols)):
-                                            if not (rr == top_r and cc == left_c) and (top_rs > 1 or top_cs > 1):
-                                                merge_covered.add(f"{rr}:{cc}")
-                                            if grid[rr][cc] == "" and top_val != "":
-                                                grid[rr][cc] = top_val
-
-                        df = cell.DisplayFormat
-                        st = {}
-                        interior = df.Interior
-                        if interior.ColorIndex != -4142 and interior.Pattern != -4142:
-                            bg_hex = _bgr_int_to_hex(interior.Color)
-                            if bg_hex:
-                                st["bg"] = bg_hex
-
-                        font = df.Font
-                        fg_hex = _bgr_int_to_hex(font.Color)
-                        if fg_hex:
-                            st["color"] = fg_hex
-                        if bool(font.Bold):
-                            st["bold"] = True
-                        if bool(font.Italic):
-                            st["italic"] = True
-
-                        h_align = align_map.get(df.HorizontalAlignment)
-                        if h_align:
-                            st["align"] = h_align
-
-                        if st:
-                            style_grid[r][c] = st
-                            if top_rs > 1 or top_cs > 1:
-                                for rr in range(r, min(r + top_rs, num_rows)):
-                                    for cc in range(c, min(c + top_cs, num_cols)):
-                                        if style_grid[rr][cc] is None:
-                                            style_grid[rr][cc] = dict(st)
-                    except Exception:
-                        continue
-
-            return _build_regions_from_grid(
-                grid, style_grid, merge_master, merge_covered,
-                header_row_idx, header_cols, sheet_names, active_sheet,
-                engine_used="Excel DisplayFormat",
-            )
-        except Exception:
-            return None
-        finally:
-            try:
-                if wb is not None:
-                    wb.Close(False)
-            except Exception:
-                pass
-            try:
-                if excel is not None:
-                    excel.Quit()
-            except Exception:
-                pass
-            pythoncom.CoUninitialize()
-
-
-# ==============================================================================
-# OPENPYXL FALLBACK PARSER
-# ==============================================================================
-def parse_excel_bytes_openpyxl(raw_bytes, requested_sheet=None):
-    """Parse an Excel workbook from bytes using openpyxl with trimmed bounds & style fidelity."""
-    if not HAS_OPENPYXL:
-        return {"ok": False, "error": "openpyxl is not installed."}
-
-    wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True)
-    try:
-        sheet_names = list(wb.sheetnames)
-        if not sheet_names:
-            return {"ok": False, "error": "Workbook contains no sheets."}
-
-        active_sheet = requested_sheet if (requested_sheet in sheet_names) else sheet_names[0]
-        ws = wb[active_sheet]
-        theme_palette = extract_theme_palette(wb)
-        cf_entries = build_cf_lookup(ws, theme_palette)
-
-        max_r = min(ws.max_row or 0, 10000)
-        max_c = min(ws.max_column or 0, 50)
-        if max_r == 0 or max_c == 0:
-            return {"ok": False, "error": f"Worksheet '{active_sheet}' is empty."}
-
-        raw_grid = []
-        grid = []
-        last_non_empty_r = -1
-        last_non_empty_c = -1
-        for r_idx, row_tuple in enumerate(ws.iter_rows(min_row=1, max_row=max_r, min_col=1, max_col=max_c, values_only=True)):
-            row_vals = [_format_cell_val(v) for v in row_tuple]
-            raw_grid.append(row_tuple)
-            grid.append(row_vals)
-            for c_idx, sv in enumerate(row_vals):
-                if sv != "":
-                    last_non_empty_r = r_idx
-                    if c_idx > last_non_empty_c:
-                        last_non_empty_c = c_idx
-
-        if last_non_empty_r < 0 or last_non_empty_c < 0:
-            return {"ok": False, "error": f"Worksheet '{active_sheet}' is empty."}
-
-        num_r = last_non_empty_r + 1
-        num_c = last_non_empty_c + 1
-        grid = [row[:num_c] for row in grid[:num_r]]
-        raw_grid = [row[:num_c] for row in raw_grid[:num_r]]
-
-        # Find header row first so we skip styling rows above it
-        header_row_idx = -1
-        header_cols = []
-        for r in range(num_r):
-            rse_idx = next((i for i, v in enumerate(grid[r]) if re.match(r"^(rse|region)$", v, re.I)), -1)
-            if rse_idx != -1 and sum(1 for v in grid[r] if v != "") >= 2:
-                header_row_idx = r
-                header_cols = [{"name": v, "idx": idx} for idx, v in enumerate(grid[r]) if v != ""]
-                break
-
-        if header_row_idx == -1:
-            return {"ok": False, "error": "Could not find an 'RSE' or 'Region' header column in this sheet."}
-
-        # Single sequential pass over cells starting at header_row_idx (no empty cell creation)
-        style_grid = [[None] * num_c for _ in range(num_r)]
-        for r_offset, cell_row in enumerate(
-            ws.iter_rows(min_row=header_row_idx + 1, max_row=num_r, min_col=1, max_col=num_c, values_only=False)
-        ):
-            r = header_row_idx + r_offset
-            if not any(grid[r]):
-                continue
-            for c, cell in enumerate(cell_row):
-                style_grid[r][c] = extract_cell_style_openpyxl(
-                    cell, r + 1, c + 1, raw_grid[r][c], grid[r][c], theme_palette, cf_entries
-                )
-
-        merge_master = {}
-        merge_covered = set()
-        for rng in ws.merged_cells.ranges:
-            top_r = rng.min_row - 1
-            bot_r = min(rng.max_row - 1, num_r - 1)
-            left_c = rng.min_col - 1
-            right_c = min(rng.max_col - 1, num_c - 1)
-            if top_r < 0 or left_c < 0 or top_r >= num_r or left_c >= num_c:
-                continue
-            top_val = grid[top_r][left_c]
-            top_style = style_grid[top_r][left_c]
-            rs = (bot_r - top_r) + 1
-            cs = (right_c - left_c) + 1
-            if rs > 1 or cs > 1:
-                merge_master[f"{top_r}:{left_c}"] = {"rs": rs, "cs": cs}
-            for rr in range(top_r, bot_r + 1):
-                for cc in range(left_c, right_c + 1):
-                    if not (rr == top_r and cc == left_c) and (rs > 1 or cs > 1):
-                        merge_covered.add(f"{rr}:{cc}")
-                    if grid[rr][cc] == "" and top_val != "":
-                        grid[rr][cc] = top_val
-                    if style_grid[rr][cc] is None and top_style is not None:
-                        style_grid[rr][cc] = dict(top_style)
-
-        return _build_regions_from_grid(
-            grid, style_grid, merge_master, merge_covered,
-            header_row_idx, header_cols, sheet_names, active_sheet,
-            engine_used="openpyxl",
-        )
-    finally:
-        try:
-            wb.close()
-        except Exception:
-            pass
-
-
-def _dedupe_header_cols(row):
-    """Build header_cols from a row, deduplicating identical column names to avoid overwrites."""
-    cols = []
-    seen = {}
-    for idx, v in enumerate(row):
-        if v == "":
-            continue
-        base = v
-        if base.lower() in seen:
-            seen[base.lower()] += 1
-            name = f"{base} ({seen[base.lower()]})"
-        else:
-            seen[base.lower()] = 1
-            name = base
-        cols.append({"name": name, "idx": idx})
-    return cols
-
-
-def _build_regions_from_grid(
-    grid, style_grid, merge_master, merge_covered,
-    header_row_idx, header_cols, sheet_names, active_sheet,
-    engine_used="openpyxl",
-):
-    """Shared region/multi-block grouping logic used by both COM DisplayFormat and openpyxl."""
-    header_cols = _dedupe_header_cols(grid[header_row_idx])
-    active_header_row_idx = header_row_idx
-
-    table_data = {}
-    region_notes = {}
-    region_headers = {}
-    region_header_styles = {}
-    region_explicit_merges = {}
-    extracted_routing = {}
-
-    current_region = ""
-    last_group_vals = {}
-    group_col_names = {"rse", "region", "ase", "specialty", "speciality", "zone", "territory"}
-    routing_col_names = {"to", "cc", "cc: zsi", "fixed cc"}
-
-    for r in range(header_row_idx + 1, len(grid)):
-        row = grid[r]
-        non_empty = [v for v in row if v != ""]
-        if not non_empty:
-            continue
-
-        matches_header = sum(
-            1 for h in header_cols if h["idx"] < len(row) and row[h["idx"]] and row[h["idx"]].lower() == h["name"].lower()
-        )
-        if matches_header >= 2:
-            header_cols = _dedupe_header_cols(row)
-            active_header_row_idx = r
-            last_group_vals = {}
-            continue
-
-        first_two = " ".join(non_empty[:2]).lower()
-        if re.search(r"\btotal\b", first_two) and not any(re.match(r"^[A-Z]{1,3}\d{2,4}$", v, re.I) for v in non_empty):
-            continue
-
-        note_idx = next((i for i, v in enumerate(row) if re.search(r"did not select|not selected|note\s*:", v, re.I)), -1)
-        if note_idx != -1:
-            label = row[note_idx]
-            detail = ", ".join(v for v in row[note_idx + 1:] if v != "")
-            if current_region:
-                region_notes.setdefault(current_region, []).append({"label": label, "detail": detail})
-            continue
-
-        row_obj = {}
-        row_styles = {}
-        row_merge_info = {}
-        for h in header_cols:
-            name = h["name"]
-            idx = h["idx"]
-            row_obj[name] = row[idx] if idx < len(row) else ""
-            if idx < len(style_grid[r]) and style_grid[r][idx]:
-                row_styles[name] = style_grid[r][idx]
-            key = f"{r}:{idx}"
-            if key in merge_master:
-                row_merge_info[name] = merge_master[key]
-            elif key in merge_covered:
-                row_merge_info[name] = {"covered": True}
-
-        rse_col = next((h for h in header_cols if re.match(r"^(rse|region)$", h["name"], re.I)), None)
-        reg_val = row_obj.get(rse_col["name"], "") if rse_col else ""
-        if not reg_val:
-            code_col = next((h for h in header_cols if re.match(r"^(ase|mpe|t\.?code|territory)$", h["name"], re.I)), None)
-            code_val = row_obj.get(code_col["name"], "") if code_col else ""
-            m = re.match(r"^([A-Za-z]+\d)", str(code_val))
-            if m:
-                reg_val = m.group(1).upper()
-            elif current_region:
-                reg_val = current_region
-
-        if not reg_val:
-            continue
-
-        if reg_val != current_region:
-            current_region = reg_val
-            last_group_vals = {}
-        if rse_col:
-            row_obj[rse_col["name"]] = current_region
-
-        for h in header_cols:
-            low = h["name"].lower()
-            if low in group_col_names:
-                if row_obj[h["name"]] != "":
-                    last_group_vals[low] = row_obj[h["name"]]
-                elif low in last_group_vals:
-                    row_obj[h["name"]] = last_group_vals[low]
-
-        if current_region not in table_data:
-            table_data[current_region] = []
-            region_headers[current_region] = [
-                h["name"] for h in header_cols if h["name"].lower() not in routing_col_names
-            ]
-            region_header_styles[current_region] = {}
-            region_explicit_merges[current_region] = []
-            for h in header_cols:
-                hs = style_grid[active_header_row_idx][h["idx"]] if h["idx"] < len(style_grid[active_header_row_idx]) else None
-                if hs:
-                    hs_copy = dict(hs)
-                    if hs_copy.get("bg") and not hs_copy.get("color") and is_dark_hex(hs_copy["bg"]):
-                        hs_copy["color"] = "#FFFFFF"
-                    region_header_styles[current_region][h["name"]] = hs_copy
-
-        to_val = row_obj.get("To") or row_obj.get("TO")
-        if to_val:
-            extracted_routing.setdefault(current_region, {})["to"] = to_val
-        cc_parts = []
-        if row_obj.get("CC: ZSI"):
-            cc_parts.append(row_obj["CC: ZSI"])
-        if row_obj.get("Fixed CC"):
-            cc_parts.append(row_obj["Fixed CC"])
-        if cc_parts:
-            extracted_routing.setdefault(current_region, {})["cc"] = "; ".join(cc_parts)
-        elif row_obj.get("CC") or row_obj.get("Cc"):
-            extracted_routing.setdefault(current_region, {})["cc"] = row_obj.get("CC") or row_obj.get("Cc")
-
-        rem_low = str(row_obj.get("Remarks", "")).lower()
-        row_obj["isRedRow"] = ("0 steps" in rem_low) or ("immediate attention" in rem_low)
-        row_obj["_styles"] = row_styles
-
-        table_data[current_region].append(row_obj)
-        region_explicit_merges[current_region].append(row_merge_info)
-
-    if not table_data:
-        return {"ok": False, "error": "No valid region rows found in this sheet."}
-
-    return {
-        "ok": True,
-        "engineUsed": engine_used,
-        "sheetNames": sheet_names,
-        "activeSheet": active_sheet,
-        "tableData": table_data,
-        "regionNotes": region_notes,
-        "regionHeaders": region_headers,
-        "regionHeaderStyles": region_header_styles,
-        "regionExplicitMerges": region_explicit_merges,
-        "extractedRouting": extracted_routing,
-    }
-
-
-def parse_excel_file_smart(file_path, requested_sheet=None):
-    """Try Microsoft Excel native DisplayFormat first; fall back to openpyxl seamlessly."""
-    res = parse_excel_com_displayformat(file_path, requested_sheet)
-    if res is not None:
-        return res
-    if str(file_path).lower().endswith(".xls"):
-        return {
-            "ok": False,
-            "error": "Legacy .xls file could not be read via Excel COM. Please save it as .xlsx in Excel and try again.",
-        }
-    raw_bytes = Path(file_path).read_bytes()
-    return parse_excel_bytes_openpyxl(raw_bytes, requested_sheet)
-
-
-def parse_routing_excel_file(file_path):
-    """Parse To/CC routing Excel file directly in Python via openpyxl."""
-    if not HAS_OPENPYXL:
-        return {"ok": False, "error": "openpyxl is not installed."}
-    if str(file_path).lower().endswith(".xls"):
-        return {"ok": False, "error": "Legacy .xls routing files are not supported. Please save as .xlsx."}
-    wb = openpyxl.load_workbook(file_path, data_only=True)
-    try:
-        ws = wb[wb.sheetnames[0]]
-        rows = list(ws.iter_rows(values_only=True))
-        if not rows:
-            return {"ok": False, "error": "Routing file is empty."}
-        headers = [str(h or "").strip() for h in rows[0]]
-        rse_i = next((i for i, h in enumerate(headers) if h.lower() in ("rse", "region")), -1)
-        to_i = next((i for i, h in enumerate(headers) if h.lower() == "to"), -1)
-        zsi_i = next((i for i, h in enumerate(headers) if "zsi" in h.lower()), -1)
-        fix_i = next((i for i, h in enumerate(headers) if "fixed" in h.lower()), -1)
-        cc_i = next((i for i, h in enumerate(headers) if h.lower() == "cc"), -1)
-        if rse_i == -1:
-            return {"ok": False, "error": "Routing Excel must contain an 'RSE' or 'Region' column."}
-
-        parsed = {}
-        for row in rows[1:]:
-            reg = _format_cell_val(row[rse_i] if rse_i < len(row) else "")
-            if not reg:
-                continue
-            entry = {}
-            if to_i != -1 and to_i < len(row) and row[to_i]:
-                entry["to"] = str(row[to_i]).strip()
-            ccs = []
-            if zsi_i != -1 and zsi_i < len(row) and row[zsi_i]:
-                ccs.append(str(row[zsi_i]).strip())
-            if fix_i != -1 and fix_i < len(row) and row[fix_i]:
-                ccs.append(str(row[fix_i]).strip())
-            if ccs:
-                entry["cc"] = "; ".join(ccs)
-            elif cc_i != -1 and cc_i < len(row) and row[cc_i]:
-                entry["cc"] = str(row[cc_i]).strip()
-            parsed[reg] = entry
-        return {"ok": True, "routing": parsed, "count": len(parsed)}
-    finally:
-        try:
-            wb.close()
-        except Exception:
-            pass
-
-
-# ==============================================================================
-# EMBEDDED MODERN HTML / TAILWIND DESKTOP UI
+# EMBEDDED OFFLINE-FIRST MODERN DESKTOP UI (ZERO EXTERNAL CDN BLOCKERS)
 # ==============================================================================
 HTML_UI = r"""<!DOCTYPE html>
 <html lang="en">
@@ -817,11 +54,403 @@ HTML_UI = r"""<!DOCTYPE html>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Outlook Email Automator - Desktop Edition</title>
-    <script src="https://cdn.tailwindcss.com"></script>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js" crossorigin="anonymous"></script>
     <style>
-        body { font-family: 'Inter', sans-serif; }
+        *, *::before, *::after { box-sizing: border-box; }
+        body {
+            margin: 0;
+            padding: 0 0 48px 0;
+            background: #f8fafc;
+            color: #1e293b;
+            font-family: 'Segoe UI', system-ui, -apple-system, Arial, sans-serif;
+            -webkit-font-smoothing: antialiased;
+        }
+        button, input, select { font-family: inherit; }
+        .hidden { display: none !important; }
+
+        /* Top Sticky Header */
+        .app-header {
+            position: sticky;
+            top: 0;
+            z-index: 20;
+            background: #ffffff;
+            border-bottom: 1px solid #e2e8f0;
+            box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+        }
+        .header-inner {
+            max-width: 1320px;
+            margin: 0 auto;
+            padding: 12px 24px;
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+        }
+        .brand-wrap { display: flex; align-items: center; gap: 12px; }
+        .brand-icon {
+            width: 38px;
+            height: 38px;
+            border-radius: 10px;
+            background: #4f46e5;
+            color: #ffffff;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+            box-shadow: 0 1px 3px rgba(79, 70, 229, 0.35);
+        }
+        .brand-title-row { display: flex; align-items: center; gap: 8px; }
+        .brand-title { margin: 0; font-size: 17px; font-weight: 700; color: #0f172a; letter-spacing: -0.01em; }
+        .brand-sub { margin: 2px 0 0 0; font-size: 11.5px; color: #64748b; }
+        .status-pill {
+            font-size: 10px;
+            font-weight: 600;
+            padding: 2px 8px;
+            border-radius: 999px;
+            background: #fef3c7;
+            color: #92400e;
+            border: 1px solid #fde68a;
+        }
+        .status-pill.ready {
+            background: #ecfdf5;
+            color: #047857;
+            border-color: #a7f3d0;
+        }
+        .header-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+        .copy-pill {
+            font-size: 11.5px;
+            font-weight: 600;
+            padding: 4px 10px;
+            border-radius: 999px;
+            background: #ecfdf5;
+            color: #059669;
+            border: 1px solid #a7f3d0;
+            opacity: 0;
+            transition: opacity 0.2s ease;
+        }
+        .btn {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 7px 12px;
+            border-radius: 8px;
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+            border: 1px solid transparent;
+            transition: background 0.15s ease, border-color 0.15s ease;
+        }
+        .btn-outline { background: #ffffff; border-color: #cbd5e1; color: #334155; }
+        .btn-outline:hover { background: #f8fafc; }
+        .btn-primary { background: #4f46e5; color: #ffffff; }
+        .btn-primary:hover { background: #4338ca; }
+        .btn-emerald { background: #059669; color: #ffffff; }
+        .btn-emerald:hover { background: #047857; }
+        .btn-dark { background: #1e293b; color: #ffffff; }
+        .btn-dark:hover { background: #0f172a; }
+        .btn-slate { background: #334155; color: #ffffff; }
+        .btn-slate:hover { background: #1e293b; }
+
+        /* Main Grid Layout */
+        .app-main {
+            max-width: 1320px;
+            margin: 22px auto 0 auto;
+            padding: 0 24px;
+            display: grid;
+            grid-template-columns: minmax(380px, 5fr) minmax(460px, 7fr);
+            gap: 22px;
+            align-items: start;
+        }
+        @media (max-width: 1000px) {
+            .app-main { grid-template-columns: 1fr; }
+        }
+        .left-col { display: flex; flex-direction: column; gap: 14px; }
+
+        /* Cards & Section Headers */
+        .card {
+            background: #ffffff;
+            border: 1px solid #e2e8f0;
+            border-radius: 12px;
+            padding: 16px;
+            box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+        }
+        .card-stack { display: flex; flex-direction: column; gap: 12px; }
+        .sec-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+        .sec-title {
+            margin: 0;
+            font-size: 11.5px;
+            font-weight: 700;
+            color: #0f172a;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            display: inline-flex;
+            align-items: center;
+            gap: 7px;
+        }
+        .dot-indigo { width: 8px; height: 8px; border-radius: 50%; background: #6366f1; display: inline-block; }
+        .muted-hint { font-size: 10.5px; color: #94a3b8; }
+        .divider { border: 0; border-top: 1px solid #f1f5f9; margin: 2px 0; }
+
+        /* Toast Banner */
+        .toast {
+            border-radius: 8px;
+            padding: 10px 12px;
+            font-size: 12px;
+            font-weight: 500;
+            border: 1px solid #a7f3d0;
+            background: #ecfdf5;
+            color: #047857;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+        }
+        .toast.error {
+            background: #fff1f2;
+            color: #be123c;
+            border-color: #fecdd3;
+        }
+        .toast-close {
+            border: 0;
+            background: transparent;
+            color: inherit;
+            font-weight: 700;
+            cursor: pointer;
+            font-size: 13px;
+        }
+
+        /* Data Source Pill Tabs & Drawers */
+        .pill-group { display: flex; align-items: center; gap: 6px; }
+        .pill-btn {
+            padding: 4px 12px;
+            border-radius: 999px;
+            font-size: 11.5px;
+            font-weight: 600;
+            cursor: pointer;
+            border: 1px solid #e2e8f0;
+            background: #f1f5f9;
+            color: #334155;
+        }
+        .pill-btn.active {
+            background: #eef2ff;
+            color: #4338ca;
+            border-color: #c7d2fe;
+        }
+        .drawer-indigo {
+            padding: 12px;
+            border-radius: 10px;
+            background: #eef2ff;
+            border: 1px solid #e0e7ff;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+        .drawer-slate {
+            padding: 12px;
+            border-radius: 10px;
+            background: #f8fafc;
+            border: 1px solid #e2e8f0;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+        .btn-pill-indigo {
+            padding: 6px 14px;
+            border-radius: 999px;
+            border: 0;
+            background: #4f46e5;
+            color: #ffffff;
+            font-size: 11.5px;
+            font-weight: 600;
+            cursor: pointer;
+        }
+        .btn-pill-indigo:hover { background: #4338ca; }
+        .btn-pill-slate {
+            padding: 6px 14px;
+            border-radius: 999px;
+            border: 0;
+            background: #334155;
+            color: #ffffff;
+            font-size: 11.5px;
+            font-weight: 600;
+            cursor: pointer;
+        }
+        .btn-pill-slate:hover { background: #1e293b; }
+        .btn-mini-link {
+            padding: 3px 9px;
+            border-radius: 999px;
+            background: #ffffff;
+            border: 1px solid #cbd5e1;
+            color: #4f46e5;
+            font-size: 10.5px;
+            font-weight: 600;
+            cursor: pointer;
+        }
+        .file-status {
+            font-size: 11.5px;
+            color: #475569;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+
+        /* Form Inputs & Grids */
+        .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+        .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 12px; }
+        .field-label {
+            display: block;
+            font-size: 10px;
+            font-weight: 700;
+            color: #64748b;
+            text-transform: uppercase;
+            margin-bottom: 3px;
+        }
+        .ctrl {
+            width: 100%;
+            padding: 6px 8px;
+            font-size: 12px;
+            color: #1e293b;
+            background: #ffffff;
+            border: 1px solid #cbd5e1;
+            border-radius: 6px;
+            outline: none;
+        }
+        .ctrl:focus { border-color: #6366f1; box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.2); }
+        .ctrl-bold { font-weight: 600; }
+        .chk-label {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 11.5px;
+            color: #334155;
+            cursor: pointer;
+        }
+        .chk-label.accent { color: #4338ca; font-weight: 600; }
+        .chk-label input[type="checkbox"] { width: 14px; height: 14px; accent-color: #4f46e5; cursor: pointer; }
+
+        /* Variables & Rich Text Toolbars */
+        .var-bar {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 6px;
+            padding: 6px 8px;
+            background: #f8fafc;
+            border: 1px solid #e2e8f0;
+            border-radius: 8px;
+        }
+        .var-pill {
+            font-family: Consolas, monospace;
+            font-size: 11px;
+            padding: 2px 8px;
+            border-radius: 999px;
+            background: #ffffff;
+            color: #4338ca;
+            border: 1px solid #c7d2fe;
+            cursor: pointer;
+            user-select: none;
+        }
+        .var-pill:hover { background: #eef2ff; }
+        .rte-toolbar {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 4px;
+            padding: 5px 8px;
+            background: #f1f5f9;
+            border: 1px solid #cbd5e1;
+            border-bottom: 0;
+            border-radius: 8px 8px 0 0;
+        }
+        .rte-btn {
+            border: 0;
+            background: transparent;
+            padding: 2px 7px;
+            border-radius: 4px;
+            font-size: 11.5px;
+            color: #1e293b;
+            cursor: pointer;
+        }
+        .rte-btn:hover { background: #ffffff; }
+        .rte-sep { width: 1px; height: 14px; background: #cbd5e1; margin: 0 2px; }
+        .rte-select {
+            font-size: 11px;
+            background: #ffffff;
+            border: 1px solid #cbd5e1;
+            border-radius: 4px;
+            padding: 2px 4px;
+            color: #334155;
+            cursor: pointer;
+        }
+        .swatch {
+            width: 14px;
+            height: 14px;
+            border-radius: 50%;
+            border: 1px solid #cbd5e1;
+            cursor: pointer;
+            padding: 0;
+        }
+        .rte-box {
+            width: 100%;
+            min-height: 88px;
+            max-height: 200px;
+            overflow-y: auto;
+            padding: 8px 10px;
+            font-size: 12px;
+            line-height: 1.5;
+            color: #1e293b;
+            background: #ffffff;
+            border: 1px solid #cbd5e1;
+            border-radius: 0 0 8px 8px;
+            outline: none;
+        }
+        .rte-box:focus { border-color: #6366f1; box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.2); }
+
+        /* Preview Window */
+        .preview-card {
+            background: #ffffff;
+            border: 1px solid #e2e8f0;
+            border-radius: 12px;
+            overflow: hidden;
+            box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+        }
+        .preview-topbar {
+            background: #1e293b;
+            color: #e2e8f0;
+            padding: 10px 16px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            font-size: 12px;
+        }
+        .traffic-dots { display: flex; align-items: center; gap: 7px; }
+        .dot-r { width: 10px; height: 10px; border-radius: 50%; background: #f43f5e; display: inline-block; }
+        .dot-y { width: 10px; height: 10px; border-radius: 50%; background: #fbbf24; display: inline-block; }
+        .dot-g { width: 10px; height: 10px; border-radius: 50%; background: #10b981; display: inline-block; }
+        .preview-headers {
+            background: #f8fafc;
+            border-bottom: 1px solid #e2e8f0;
+            padding: 14px 16px;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            font-size: 12px;
+        }
+        .hdr-row {
+            display: grid;
+            grid-template-columns: 56px 1fr;
+            align-items: center;
+            gap: 6px;
+        }
+        .hdr-lbl { color: #94a3b8; font-weight: 600; }
+        .hdr-subj {
+            padding-top: 8px;
+            border-top: 1px solid #e2e8f0;
+        }
+        .subj-val { font-size: 13.5px; font-weight: 700; color: #0f172a; padding: 2px 6px; }
+        .preview-body-wrap { padding: 24px 28px; background: #ffffff; overflow-x: auto; }
+
+        /* Email Body & Table Styles */
         .email-body {
             font-family: Calibri, Arial, sans-serif;
             font-size: 11pt;
@@ -854,21 +483,11 @@ HTML_UI = r"""<!DOCTYPE html>
             white-space: normal;
             max-width: 280px;
         }
-        .email-table.excel-retained {
-            border: 1px solid #d1d5db;
-        }
+        .email-table.excel-retained { border: 1px solid #d1d5db; }
         .email-table.excel-retained th,
-        .email-table.excel-retained td {
-            border: 1px solid #d1d5db;
-        }
-        .email-table .totals-row td {
-            background-color: #ffff00;
-            font-weight: bold;
-        }
-        .email-table .note-row td {
-            background-color: #ffff00;
-            font-weight: bold;
-        }
+        .email-table.excel-retained td { border: 1px solid #d1d5db; }
+        .email-table .totals-row td { background-color: #ffff00; font-weight: bold; }
+        .email-table .note-row td { background-color: #ffff00; font-weight: bold; }
         .email-table .note-row td.note-value {
             background-color: #ffffff;
             color: #1f4e79;
@@ -882,278 +501,252 @@ HTML_UI = r"""<!DOCTYPE html>
         .bg-red-row td.text-green, .bg-red-row td.text-red { color: #ffffff !important; }
     </style>
 </head>
-<body class="bg-slate-50 min-h-screen text-slate-800 antialiased pb-12">
+<body>
 
-    <header class="bg-white border-b border-slate-200 sticky top-0 z-10 shadow-sm">
-        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3.5 flex flex-wrap justify-between items-center gap-4">
-            <div class="flex items-center space-x-3">
-                <div class="bg-indigo-600 text-white p-2 rounded-lg shadow-sm">
-                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+    <header class="app-header">
+        <div class="header-inner">
+            <div class="brand-wrap">
+                <div class="brand-icon">
+                    <svg width="22" height="22" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 8l7.89 5.26a2 2 0 002.22 0L21 8M5 19h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z"></path>
                     </svg>
                 </div>
                 <div>
-                    <div class="flex items-center gap-2">
-                        <h1 class="text-lg font-bold text-slate-900 tracking-tight">Outlook Email Automator</h1>
-                        <span id="memoryBadge" class="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
-                            Windows Memory Active
-                        </span>
+                    <div class="brand-title-row">
+                        <h1 class="brand-title">Outlook Email Automator</h1>
+                        <span id="memoryBadge" class="status-pill">Connecting...</span>
                     </div>
-                    <p class="text-xs text-slate-500">Auto-saving routing, templates, fonts, signature &amp; native Excel formatting</p>
+                    <p class="brand-sub">Offline-ready desktop app &bull; auto-saving routing, templates, fonts &amp; native Excel formatting</p>
                 </div>
             </div>
 
-            <div class="flex flex-wrap items-center gap-2">
-                <span id="copyFeedback" class="text-emerald-600 bg-emerald-50 border border-emerald-200 px-3 py-1 rounded-full text-xs font-medium opacity-0 transition-opacity duration-200">
-                    Copied
-                </span>
-                <button onclick="copyText('emailSubject')" class="inline-flex items-center gap-1.5 bg-white border border-slate-300 text-slate-700 px-3 py-2 rounded-lg hover:bg-slate-50 transition text-xs font-semibold shadow-sm">
-                    Copy Subject
-                </button>
-                <button onclick="copyRichText('emailBodyContent')" class="inline-flex items-center gap-1.5 bg-white border border-slate-300 text-slate-700 px-3 py-2 rounded-lg hover:bg-slate-50 transition text-xs font-semibold shadow-sm">
-                    Copy Body
-                </button>
-                <button onclick="openOutlookDraft()" class="inline-flex items-center gap-1.5 bg-indigo-600 text-white px-3.5 py-2 rounded-lg hover:bg-indigo-700 transition text-xs font-semibold shadow-sm">
-                    Open in Outlook
-                </button>
-                <button onclick="batchOutlookDrafts()" class="inline-flex items-center gap-1.5 bg-emerald-600 text-white px-3.5 py-2 rounded-lg hover:bg-emerald-700 transition text-xs font-semibold shadow-sm">
-                    Batch Outlook Drafts
-                </button>
-                <button onclick="exportEML()" class="inline-flex items-center gap-1.5 bg-slate-800 text-white px-3 py-2 rounded-lg hover:bg-slate-900 transition text-xs font-semibold shadow-sm">
-                    .EML
-                </button>
-                <button onclick="batchExportZip()" class="inline-flex items-center gap-1.5 bg-slate-700 text-white px-3 py-2 rounded-lg hover:bg-slate-800 transition text-xs font-semibold shadow-sm">
-                    .ZIP
-                </button>
+            <div class="header-actions">
+                <span id="copyFeedback" class="copy-pill">Copied</span>
+                <button type="button" onclick="copyText('emailSubject')" class="btn btn-outline">Copy Subject</button>
+                <button type="button" onclick="copyRichText('emailBodyContent')" class="btn btn-outline">Copy Body</button>
+                <button type="button" onclick="openOutlookDraft()" class="btn btn-primary">Open in Outlook</button>
+                <button type="button" onclick="batchOutlookDrafts()" class="btn btn-emerald">Batch Outlook Drafts</button>
+                <button type="button" onclick="exportEML()" class="btn btn-dark">.EML</button>
+                <button type="button" onclick="batchExportZip()" class="btn btn-slate">.ZIP</button>
             </div>
         </div>
     </header>
 
-    <main class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 mt-6">
-        <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            <div class="lg:col-span-5 space-y-4">
-                <div id="statusToast" class="hidden rounded-lg p-3 text-xs font-medium border flex items-center justify-between transition-all">
-                    <span id="statusToastMsg"></span>
-                    <button onclick="document.getElementById('statusToast').classList.add('hidden')" class="text-slate-400 hover:text-slate-600 font-bold ml-2">x</button>
-                </div>
+    <main class="app-main">
+        <div class="left-col">
+            <div id="statusToast" class="toast hidden">
+                <span id="statusToastMsg"></span>
+                <button type="button" onclick="document.getElementById('statusToast').classList.add('hidden')" class="toast-close">x</button>
+            </div>
 
-                <div class="bg-white rounded-xl shadow-sm border border-slate-200 p-4 space-y-3.5">
-                    <div class="flex flex-wrap items-center justify-between gap-2">
-                        <span class="text-xs font-bold text-slate-900 uppercase tracking-wider flex items-center gap-1.5">
-                            <span class="w-2 h-2 rounded-full bg-indigo-500"></span>
-                            1. Data Sources
-                        </span>
-                        <div class="flex items-center gap-1.5">
-                            <button onclick="toggleBubble('tableUploadBubble')" id="btnTableBubble" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-200 transition cursor-pointer">
-                                <span id="tableBubbleText">Table (.xlsx)</span>
-                            </button>
-                            <button onclick="toggleBubble('routingUploadBubble')" id="btnRoutingBubble" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-200 transition cursor-pointer">
-                                <span id="routingBubbleText">Routing (To/CC)</span>
-                            </button>
-                        </div>
-                    </div>
-
-                    <div id="tableUploadBubble" class="p-3 bg-indigo-50/60 border border-indigo-100 rounded-lg space-y-2">
-                        <div class="flex justify-between items-center">
-                            <span class="text-[11px] font-bold text-indigo-950">Select Table Excel (.xlsx)</span>
-                            <span class="text-[10px] text-indigo-600 font-medium">Native Excel DisplayFormat engine</span>
-                        </div>
-                        <div class="flex items-center gap-2">
-                            <button type="button" id="btnPickExcel" onclick="pickExcelFile()" class="px-3 py-1.5 rounded-full text-[11px] font-semibold bg-indigo-600 text-white hover:bg-indigo-700 transition cursor-pointer shadow-sm">
-                                Choose Excel File
-                            </button>
-                            <span id="excelFileLabel" class="text-[11px] text-slate-600 truncate">Using sample data</span>
-                        </div>
-                        <div id="sheetSelectorRow" class="hidden pt-1 flex items-center justify-between gap-2">
-                            <label for="sheetSelect" class="text-[10px] font-semibold text-indigo-900 uppercase">Active Sheet:</label>
-                            <select id="sheetSelect" onchange="handleSheetChange()" class="border border-indigo-200 rounded px-2 py-0.5 text-xs bg-white font-semibold text-slate-800"></select>
-                        </div>
-                    </div>
-
-                    <div id="routingUploadBubble" class="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2 hidden">
-                        <div class="flex justify-between items-center">
-                            <span class="text-[11px] font-bold text-slate-700">Select Routing (.xlsx)</span>
-                            <button type="button" onclick="downloadDemoRouting()" class="text-[10px] bg-white border border-slate-200 px-2 py-0.5 rounded-full text-indigo-600 hover:text-indigo-800 font-semibold">
-                                Get Demo File
-                            </button>
-                        </div>
-                        <div class="flex items-center gap-2">
-                            <button type="button" onclick="pickRoutingFile()" class="px-3 py-1.5 rounded-full text-[11px] font-semibold bg-slate-700 text-white hover:bg-slate-800 transition cursor-pointer shadow-sm">
-                                Choose Routing File
-                            </button>
-                            <span class="text-[10px] text-slate-500">Auto-remembered on Windows</span>
-                        </div>
-                    </div>
-
-                    <hr class="border-slate-100">
-
-                    <div class="space-y-2.5">
-                        <h2 class="text-xs font-bold text-slate-900 uppercase tracking-wider flex items-center gap-1.5">
-                            <span class="w-2 h-2 rounded-full bg-indigo-500"></span>
-                            2. Parameters &amp; Layout
-                        </h2>
-                        <div class="grid grid-cols-3 gap-2">
-                            <div>
-                                <label for="regionSelect" class="block text-[10px] font-semibold text-slate-500 uppercase mb-0.5">Region (RSE)</label>
-                                <select id="regionSelect" class="w-full border border-slate-300 rounded-md px-2 py-1.5 text-xs bg-white font-semibold text-slate-800 focus:ring-2 focus:ring-indigo-500 focus:outline-none cursor-pointer" onchange="renderEmail()">
-                                    <option value="R4">R4</option>
-                                    <option value="A2">A2</option>
-                                    <option value="N4">N4</option>
-                                </select>
-                            </div>
-                            <div>
-                                <label for="shortDate" class="block text-[10px] font-semibold text-slate-500 uppercase mb-0.5">Short Date</label>
-                                <input type="text" id="shortDate" class="w-full border border-slate-300 rounded-md px-2 py-1.5 text-xs text-slate-800 focus:ring-2 focus:ring-indigo-500 focus:outline-none" oninput="scheduleTextRender()">
-                            </div>
-                            <div>
-                                <label for="longDate" class="block text-[10px] font-semibold text-slate-500 uppercase mb-0.5">Long Date</label>
-                                <input type="text" id="longDate" class="w-full border border-slate-300 rounded-md px-2 py-1.5 text-xs text-slate-800 focus:ring-2 focus:ring-indigo-500 focus:outline-none" oninput="scheduleTextRender()">
-                            </div>
-                        </div>
-
-                        <div class="grid grid-cols-2 gap-x-3 gap-y-1.5 pt-1 text-[11px] text-slate-700">
-                            <label class="inline-flex items-center gap-1.5 cursor-pointer">
-                                <input type="checkbox" id="mergeGroupCells" checked onchange="onSettingChange()" class="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 w-3.5 h-3.5">
-                                <span>Merge repeated cells</span>
-                            </label>
-                            <label class="inline-flex items-center gap-1.5 cursor-pointer">
-                                <input type="checkbox" id="showTotalRow" checked onchange="onSettingChange()" class="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 w-3.5 h-3.5">
-                                <span>Show Total row</span>
-                            </label>
-                            <label class="inline-flex items-center gap-1.5 cursor-pointer">
-                                <input type="checkbox" id="includeNoteRows" checked onchange="onSettingChange()" class="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 w-3.5 h-3.5">
-                                <span>Include bottom notes</span>
-                            </label>
-                            <label class="inline-flex items-center gap-1.5 cursor-pointer font-medium text-indigo-700">
-                                <input type="checkbox" id="retainExcelDesign" checked onchange="onSettingChange()" class="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 w-3.5 h-3.5">
-                                <span>Retain Excel table design</span>
-                            </label>
-                        </div>
-
-                        <div class="grid grid-cols-3 gap-2 pt-1.5 border-t border-slate-100">
-                            <div>
-                                <label for="globalFontFamily" class="block text-[10px] font-semibold text-slate-500 uppercase mb-0.5">Email Font</label>
-                                <select id="globalFontFamily" onchange="onSettingChange()" class="w-full border border-slate-300 rounded-md px-2 py-1 text-xs bg-white text-slate-800 focus:ring-2 focus:ring-indigo-500 focus:outline-none">
-                                    <option value="Calibri, Arial, sans-serif" selected>Calibri</option>
-                                    <option value="Segoe UI, Arial, sans-serif">Segoe UI</option>
-                                    <option value="Arial, Helvetica, sans-serif">Arial</option>
-                                    <option value="Aptos, Calibri, sans-serif">Aptos</option>
-                                    <option value="Verdana, Geneva, sans-serif">Verdana</option>
-                                    <option value="Tahoma, Geneva, sans-serif">Tahoma</option>
-                                    <option value="Times New Roman, Times, serif">Times New Roman</option>
-                                </select>
-                            </div>
-                            <div>
-                                <label for="bodyFontSize" class="block text-[10px] font-semibold text-slate-500 uppercase mb-0.5">Body &amp; Sig Size</label>
-                                <select id="bodyFontSize" onchange="onSettingChange()" class="w-full border border-slate-300 rounded-md px-2 py-1 text-xs bg-white text-slate-800 focus:ring-2 focus:ring-indigo-500 focus:outline-none">
-                                    <option value="9pt">9 pt</option>
-                                    <option value="10pt">10 pt</option>
-                                    <option value="10.5pt">10.5 pt</option>
-                                    <option value="11pt" selected>11 pt</option>
-                                    <option value="12pt">12 pt</option>
-                                    <option value="13pt">13 pt</option>
-                                    <option value="14pt">14 pt</option>
-                                </select>
-                            </div>
-                            <div>
-                                <label for="tableFontSize" class="block text-[10px] font-semibold text-slate-500 uppercase mb-0.5">Table Font Size</label>
-                                <select id="tableFontSize" onchange="onSettingChange()" class="w-full border border-slate-300 rounded-md px-2 py-1 text-xs bg-white text-slate-800 focus:ring-2 focus:ring-indigo-500 focus:outline-none">
-                                    <option value="8.5pt">8.5 pt</option>
-                                    <option value="9pt">9 pt</option>
-                                    <option value="9.5pt">9.5 pt</option>
-                                    <option value="10pt">10 pt</option>
-                                    <option value="10.5pt" selected>10.5 pt</option>
-                                    <option value="11pt">11 pt</option>
-                                    <option value="12pt">12 pt</option>
-                                </select>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-
-                <div class="bg-white rounded-xl shadow-sm border border-slate-200 p-4 space-y-2.5">
-                    <div class="flex justify-between items-center">
-                        <h2 class="text-xs font-bold text-slate-900 uppercase tracking-wider flex items-center gap-1.5">
-                            <span class="w-2 h-2 rounded-full bg-indigo-500"></span>
-                            3. Customize Template
-                        </h2>
-                        <span class="text-[10px] text-slate-400">Auto-saved to disk</span>
-                    </div>
-                    <div class="flex flex-wrap gap-1.5 items-center bg-slate-50 p-1.5 rounded-lg border border-slate-200/80">
-                        <span class="text-[10px] text-slate-500 font-semibold uppercase px-1">Variables:</span>
-                        <span draggable="true" ondragstart="handleDragStart(event, '{region}')" onclick="insertVariable('{region}')" class="cursor-pointer select-none text-[11px] font-mono bg-white hover:bg-indigo-50 text-indigo-700 px-2 py-0.5 rounded-full border border-indigo-200 transition">{region}</span>
-                        <span draggable="true" ondragstart="handleDragStart(event, '{shortDate}')" onclick="insertVariable('{shortDate}')" class="cursor-pointer select-none text-[11px] font-mono bg-white hover:bg-indigo-50 text-indigo-700 px-2 py-0.5 rounded-full border border-indigo-200 transition">{shortDate}</span>
-                        <span draggable="true" ondragstart="handleDragStart(event, '{longDate}')" onclick="insertVariable('{longDate}')" class="cursor-pointer select-none text-[11px] font-mono bg-white hover:bg-indigo-50 text-indigo-700 px-2 py-0.5 rounded-full border border-indigo-200 transition">{longDate}</span>
-                    </div>
-                    <div>
-                        <label class="block text-[10px] font-semibold text-slate-500 uppercase mb-0.5">Subject Line</label>
-                        <input type="text" id="subjectTemplate" onfocus="lastFocusedTarget = this" onblur="saveMemoryToDisk()" ondragover="allowDrop(event)" ondrop="handleDrop(event)" class="w-full border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 focus:ring-2 focus:ring-indigo-500 focus:outline-none" value="RE: Shelving Status of Ventrax HFA Inhaler {shortDate} of {region}" oninput="scheduleTextRender(true)">
-                    </div>
-                    <div>
-                        <label class="block text-[10px] font-semibold text-slate-500 uppercase mb-0.5">Opening Body Text</label>
-                        <div class="flex flex-wrap items-center gap-1 bg-slate-100 border border-b-0 border-slate-300 rounded-t-lg px-2 py-1">
-                            <button type="button" onmousedown="event.preventDefault(); execBodyCmd('bold')" class="px-2 py-0.5 rounded hover:bg-white text-xs font-bold text-slate-800">B</button>
-                            <button type="button" onmousedown="event.preventDefault(); execBodyCmd('italic')" class="px-2 py-0.5 rounded hover:bg-white text-xs italic font-serif text-slate-800">I</button>
-                            <button type="button" onmousedown="event.preventDefault(); execBodyCmd('underline')" class="px-2 py-0.5 rounded hover:bg-white text-xs underline text-slate-800">U</button>
-                            <span class="h-3.5 w-[1px] bg-slate-300 mx-0.5"></span>
-                            <button type="button" onmousedown="event.preventDefault(); changeRichFontSize('bodyEditor', -1)" class="px-1.5 py-0.5 rounded hover:bg-white text-[11px] font-semibold text-slate-700">A-</button>
-                            <button type="button" onmousedown="event.preventDefault(); changeRichFontSize('bodyEditor', 1)" class="px-1.5 py-0.5 rounded hover:bg-white text-[11px] font-semibold text-slate-700">A+</button>
-                            <select onchange="applyExactFontSize('bodyEditor', this.value); this.selectedIndex=0;" class="text-[11px] bg-white border border-slate-200 rounded px-1 py-0.5 text-slate-700 cursor-pointer">
-                                <option value="">Size</option>
-                                <option value="9pt">9 pt</option>
-                                <option value="10pt">10 pt</option>
-                                <option value="11pt">11 pt</option>
-                                <option value="12pt">12 pt</option>
-                                <option value="14pt">14 pt</option>
-                                <option value="16pt">16 pt</option>
-                            </select>
-                            <span class="h-3.5 w-[1px] bg-slate-300 mx-0.5"></span>
-                            <label class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-white cursor-pointer text-[11px] font-semibold text-slate-700">
-                                <span class="underline decoration-2" id="colorIndicator">A</span>
-                                <input type="color" value="#e6005c" onchange="applyBodyColor(this.value)" class="w-3.5 h-3.5 p-0 border-0 bg-transparent cursor-pointer">
-                            </label>
-                            <button type="button" onmousedown="event.preventDefault(); applyBodyColor('#000000')" class="w-3.5 h-3.5 rounded-full bg-black border border-slate-300"></button>
-                            <button type="button" onmousedown="event.preventDefault(); applyBodyColor('#1f4e79')" class="w-3.5 h-3.5 rounded-full bg-[#1f4e79] border border-slate-300"></button>
-                            <button type="button" onmousedown="event.preventDefault(); applyBodyColor('#dc2626')" class="w-3.5 h-3.5 rounded-full bg-red-600 border border-slate-300"></button>
-                            <button type="button" onmousedown="event.preventDefault(); applyBodyColor('#16a34a')" class="w-3.5 h-3.5 rounded-full bg-green-600 border border-slate-300"></button>
-                            <button type="button" onmousedown="event.preventDefault(); execBodyCmd('hiliteColor', '#fef08a')" class="px-1.5 py-0.5 rounded bg-yellow-200 text-[10px] font-bold text-slate-800">H</button>
-                            <button type="button" onmousedown="event.preventDefault(); execBodyCmd('removeFormat'); onSettingChange();" class="ml-auto px-1.5 py-0.5 rounded hover:bg-white text-[10px] text-slate-500">Clear</button>
-                        </div>
-                        <div id="bodyEditor" contenteditable="true" onfocus="lastFocusedTarget = this" onblur="saveMemoryToDisk()" ondragover="allowDrop(event)" ondrop="handleDrop(event)" oninput="scheduleTextRender(true)" class="w-full min-h-[85px] border border-slate-300 rounded-b-lg px-2.5 py-2 text-xs text-slate-800 bg-white focus:ring-2 focus:ring-indigo-500 focus:outline-none leading-relaxed">Dear Vai,<br><br>Please find below the MPE-wise shelving status of Ventrax HFA Inhaler (VHI) as of {longDate}</div>
-                    </div>
-                </div>
-
-                <div class="bg-white rounded-xl shadow-sm border border-slate-200 p-4">
-                    <div class="flex items-center justify-between">
-                        <label class="inline-flex items-center gap-2 cursor-pointer">
-                            <input type="checkbox" id="includeSignature" checked onchange="onSettingChange()" class="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 w-3.5 h-3.5 cursor-pointer">
-                            <span class="text-xs font-bold text-slate-900 uppercase tracking-wider">4. Append Signature</span>
-                        </label>
-                        <button onclick="toggleBubble('signatureEditorDrawer')" class="text-[11px] font-semibold text-indigo-600 hover:text-indigo-800 px-2 py-0.5 rounded-full hover:bg-indigo-50 transition">
-                            Edit Details
+            <!-- Card 1 & 2: Data Sources + Parameters & Layout -->
+            <div class="card card-stack">
+                <div class="sec-row">
+                    <span class="sec-title"><span class="dot-indigo"></span>1. Data Sources</span>
+                    <div class="pill-group">
+                        <button type="button" onclick="toggleBubble('tableUploadBubble')" id="btnTableBubble" class="pill-btn active">
+                            <span id="tableBubbleText">Table (.xlsx)</span>
+                        </button>
+                        <button type="button" onclick="toggleBubble('routingUploadBubble')" id="btnRoutingBubble" class="pill-btn">
+                            <span id="routingBubbleText">Routing (To/CC)</span>
                         </button>
                     </div>
+                </div>
 
-                    <div id="signatureEditorDrawer" class="mt-3 pt-2.5 border-t border-slate-100 space-y-2 text-xs">
-                        <div class="flex items-center justify-between">
-                            <span class="text-[10px] font-semibold text-slate-500 uppercase">Signature Editor (Auto-Saved)</span>
-                            <div class="flex items-center gap-2">
-                                <label class="text-[10px] text-indigo-600 hover:text-indigo-800 font-semibold cursor-pointer">
-                                    + Custom Logo
-                                    <input type="file" accept="image/*" class="hidden" onchange="handleSigLogoUpload(event)">
-                                </label>
-                                <button onclick="resetDefaultSignature()" class="text-[10px] text-slate-400 hover:text-slate-600">Reset</button>
-                            </div>
+                <div id="tableUploadBubble" class="drawer-indigo">
+                    <div class="sec-row">
+                        <span style="font-size:11.5px; font-weight:700; color:#1e1b4b;">Select Table Excel (.xlsx)</span>
+                        <span style="font-size:10px; font-weight:600; color:#4f46e5;">Native Excel DisplayFormat engine</span>
+                    </div>
+                    <div style="display:flex; align-items:center; gap:8px;">
+                        <button type="button" id="btnPickExcel" onclick="pickExcelFile()" class="btn-pill-indigo">Choose Excel File</button>
+                        <span id="excelFileLabel" class="file-status">Using sample data</span>
+                    </div>
+                    <div id="sheetSelectorRow" class="hidden sec-row" style="padding-top:4px;">
+                        <label for="sheetSelect" style="font-size:10px; font-weight:700; color:#312e81; text-transform:uppercase;">Active Sheet:</label>
+                        <select id="sheetSelect" onchange="handleSheetChange()" class="ctrl ctrl-bold" style="width:auto; min-width:140px; padding:3px 8px;"></select>
+                    </div>
+                </div>
+
+                <div id="routingUploadBubble" class="drawer-slate hidden">
+                    <div class="sec-row">
+                        <span style="font-size:11.5px; font-weight:700; color:#334155;">Select Routing (.xlsx)</span>
+                        <button type="button" onclick="downloadDemoRouting()" class="btn-mini-link">Get Demo File</button>
+                    </div>
+                    <div style="display:flex; align-items:center; gap:8px;">
+                        <button type="button" onclick="pickRoutingFile()" class="btn-pill-slate">Choose Routing File</button>
+                        <span style="font-size:10.5px; color:#64748b;">Auto-remembered on Windows</span>
+                    </div>
+                </div>
+
+                <hr class="divider">
+
+                <div class="card-stack" style="gap:10px;">
+                    <h2 class="sec-title"><span class="dot-indigo"></span>2. Parameters &amp; Layout</h2>
+
+                    <div class="grid-3">
+                        <div>
+                            <label for="regionSelect" class="field-label">Region (RSE)</label>
+                            <select id="regionSelect" class="ctrl ctrl-bold" onchange="renderEmail()">
+                                <option value="R4">R4</option>
+                                <option value="A2">A2</option>
+                                <option value="N4">N4</option>
+                            </select>
                         </div>
+                        <div>
+                            <label for="shortDate" class="field-label">Short Date</label>
+                            <input type="text" id="shortDate" class="ctrl" oninput="scheduleTextRender()">
+                        </div>
+                        <div>
+                            <label for="longDate" class="field-label">Long Date</label>
+                            <input type="text" id="longDate" class="ctrl" oninput="scheduleTextRender()">
+                        </div>
+                    </div>
 
-                        <div class="flex flex-wrap items-center gap-1 bg-slate-100 border border-b-0 border-slate-300 rounded-t-lg px-2 py-1">
-                            <button type="button" onmousedown="event.preventDefault(); execSigCmd('bold')" class="px-1.5 py-0.5 rounded hover:bg-white text-[11px] font-bold text-slate-800">B</button>
-                            <button type="button" onmousedown="event.preventDefault(); execSigCmd('italic')" class="px-1.5 py-0.5 rounded hover:bg-white text-[11px] italic font-serif text-slate-800">I</button>
-                            <button type="button" onmousedown="event.preventDefault(); execSigCmd('underline')" class="px-1.5 py-0.5 rounded hover:bg-white text-[11px] underline text-slate-800">U</button>
-                            <span class="h-3 w-[1px] bg-slate-300 mx-0.5"></span>
-                            <button type="button" onmousedown="event.preventDefault(); changeRichFontSize('sigPasteBox', -1)" class="px-1.5 py-0.5 rounded hover:bg-white text-[10px] font-semibold text-slate-700">A-</button>
-                            <button type="button" onmousedown="event.preventDefault(); changeRichFontSize('sigPasteBox', 1)" class="px-1.5 py-0.5 rounded hover:bg-white text-[10px] font-semibold text-slate-700">A+</button>
-                            <select onchange="applyExactFontSize('sigPasteBox', this.value); this.selectedIndex=0;" class="text-[10px] bg-white border border-slate-200 rounded px-1 py-0.5 text-slate-700 cursor-pointer">
+                    <div class="grid-2" style="padding-top:2px;">
+                        <label class="chk-label">
+                            <input type="checkbox" id="mergeGroupCells" checked onchange="onSettingChange()">
+                            <span>Merge repeated cells</span>
+                        </label>
+                        <label class="chk-label">
+                            <input type="checkbox" id="showTotalRow" checked onchange="onSettingChange()">
+                            <span>Show Total row</span>
+                        </label>
+                        <label class="chk-label">
+                            <input type="checkbox" id="includeNoteRows" checked onchange="onSettingChange()">
+                            <span>Include bottom notes</span>
+                        </label>
+                        <label class="chk-label accent">
+                            <input type="checkbox" id="retainExcelDesign" checked onchange="onSettingChange()">
+                            <span>Retain Excel table design</span>
+                        </label>
+                    </div>
+
+                    <div class="grid-3" style="padding-top:8px; border-top:1px solid #f1f5f9;">
+                        <div>
+                            <label for="globalFontFamily" class="field-label">Email Font</label>
+                            <select id="globalFontFamily" onchange="onSettingChange()" class="ctrl">
+                                <option value="Calibri, Arial, sans-serif" selected>Calibri</option>
+                                <option value="Segoe UI, Arial, sans-serif">Segoe UI</option>
+                                <option value="Arial, Helvetica, sans-serif">Arial</option>
+                                <option value="Aptos, Calibri, sans-serif">Aptos</option>
+                                <option value="Verdana, Geneva, sans-serif">Verdana</option>
+                                <option value="Tahoma, Geneva, sans-serif">Tahoma</option>
+                                <option value="Times New Roman, Times, serif">Times New Roman</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label for="bodyFontSize" class="field-label">Body &amp; Sig Size</label>
+                            <select id="bodyFontSize" onchange="onSettingChange()" class="ctrl">
+                                <option value="9pt">9 pt</option>
+                                <option value="10pt">10 pt</option>
+                                <option value="10.5pt">10.5 pt</option>
+                                <option value="11pt" selected>11 pt</option>
+                                <option value="12pt">12 pt</option>
+                                <option value="13pt">13 pt</option>
+                                <option value="14pt">14 pt</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label for="tableFontSize" class="field-label">Table Font Size</label>
+                            <select id="tableFontSize" onchange="onSettingChange()" class="ctrl">
+                                <option value="8.5pt">8.5 pt</option>
+                                <option value="9pt">9 pt</option>
+                                <option value="9.5pt">9.5 pt</option>
+                                <option value="10pt">10 pt</option>
+                                <option value="10.5pt" selected>10.5 pt</option>
+                                <option value="11pt">11 pt</option>
+                                <option value="12pt">12 pt</option>
+                            </select>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Card 3: Customize Template -->
+            <div class="card card-stack" style="gap:10px;">
+                <div class="sec-row">
+                    <h2 class="sec-title"><span class="dot-indigo"></span>3. Customize Template</h2>
+                    <span class="muted-hint">Auto-saved to disk</span>
+                </div>
+
+                <div class="var-bar">
+                    <span style="font-size:10px; font-weight:700; color:#64748b; text-transform:uppercase; padding:0 4px;">Variables:</span>
+                    <span draggable="true" ondragstart="handleDragStart(event, '{region}')" onclick="insertVariable('{region}')" class="var-pill">{region}</span>
+                    <span draggable="true" ondragstart="handleDragStart(event, '{shortDate}')" onclick="insertVariable('{shortDate}')" class="var-pill">{shortDate}</span>
+                    <span draggable="true" ondragstart="handleDragStart(event, '{longDate}')" onclick="insertVariable('{longDate}')" class="var-pill">{longDate}</span>
+                </div>
+
+                <div>
+                    <label for="subjectTemplate" class="field-label">Subject Line</label>
+                    <input type="text" id="subjectTemplate" onfocus="lastFocusedTarget = this" onblur="saveMemoryToDisk()" ondragover="allowDrop(event)" ondrop="handleDrop(event)" class="ctrl" value="RE: Shelving Status of Ventrax HFA Inhaler {shortDate} of {region}" oninput="scheduleTextRender(true)">
+                </div>
+
+                <div>
+                    <label class="field-label">Opening Body Text</label>
+                    <div class="rte-toolbar">
+                        <button type="button" onmousedown="event.preventDefault(); execBodyCmd('bold')" class="rte-btn" style="font-weight:700;">B</button>
+                        <button type="button" onmousedown="event.preventDefault(); execBodyCmd('italic')" class="rte-btn" style="font-style:italic; font-family:Georgia, serif;">I</button>
+                        <button type="button" onmousedown="event.preventDefault(); execBodyCmd('underline')" class="rte-btn" style="text-decoration:underline;">U</button>
+                        <span class="rte-sep"></span>
+                        <button type="button" onmousedown="event.preventDefault(); changeRichFontSize('bodyEditor', -1)" class="rte-btn" style="font-weight:600;">A-</button>
+                        <button type="button" onmousedown="event.preventDefault(); changeRichFontSize('bodyEditor', 1)" class="rte-btn" style="font-weight:600;">A+</button>
+                        <select onchange="applyExactFontSize('bodyEditor', this.value); this.selectedIndex=0;" class="rte-select">
+                            <option value="">Size</option>
+                            <option value="9pt">9 pt</option>
+                            <option value="10pt">10 pt</option>
+                            <option value="11pt">11 pt</option>
+                            <option value="12pt">12 pt</option>
+                            <option value="14pt">14 pt</option>
+                            <option value="16pt">16 pt</option>
+                        </select>
+                        <span class="rte-sep"></span>
+                        <label style="display:inline-flex; align-items:center; gap:3px; padding:2px 5px; cursor:pointer; font-size:11px; font-weight:700;">
+                            <span id="colorIndicator" style="text-decoration:underline; text-decoration-thickness:2px;">A</span>
+                            <input type="color" value="#e6005c" onchange="applyBodyColor(this.value)" style="width:14px; height:14px; padding:0; border:0; background:transparent; cursor:pointer;">
+                        </label>
+                        <button type="button" onmousedown="event.preventDefault(); applyBodyColor('#000000')" class="swatch" style="background:#000000;"></button>
+                        <button type="button" onmousedown="event.preventDefault(); applyBodyColor('#1f4e79')" class="swatch" style="background:#1f4e79;"></button>
+                        <button type="button" onmousedown="event.preventDefault(); applyBodyColor('#dc2626')" class="swatch" style="background:#dc2626;"></button>
+                        <button type="button" onmousedown="event.preventDefault(); applyBodyColor('#16a34a')" class="swatch" style="background:#16a34a;"></button>
+                        <button type="button" onmousedown="event.preventDefault(); execBodyCmd('hiliteColor', '#fef08a')" class="rte-btn" style="background:#fef08a; font-weight:700; font-size:10.5px;">H</button>
+                        <button type="button" onmousedown="event.preventDefault(); execBodyCmd('removeFormat'); onSettingChange();" class="rte-btn" style="margin-left:auto; color:#64748b; font-size:10.5px;">Clear</button>
+                    </div>
+                    <div id="bodyEditor" contenteditable="true" onfocus="lastFocusedTarget = this" onblur="saveMemoryToDisk()" ondragover="allowDrop(event)" ondrop="handleDrop(event)" oninput="scheduleTextRender(true)" class="rte-box">Dear Vai,<br><br>Please find below the MPE-wise shelving status of Ventrax HFA Inhaler (VHI) as of {longDate}</div>
+                </div>
+            </div>
+
+            <!-- Card 4: Append Signature -->
+            <div class="card">
+                <div class="sec-row">
+                    <label class="chk-label" style="font-weight:700; text-transform:uppercase; letter-spacing:0.05em; color:#0f172a;">
+                        <input type="checkbox" id="includeSignature" checked onchange="onSettingChange()">
+                        <span>4. Append Signature</span>
+                    </label>
+                    <button type="button" onclick="toggleBubble('signatureEditorDrawer')" class="btn-mini-link" style="border:0;">Edit Details</button>
+                </div>
+
+                <div id="signatureEditorDrawer" class="card-stack" style="margin-top:12px; padding-top:10px; border-top:1px solid #f1f5f9; gap:8px;">
+                    <div class="sec-row">
+                        <span style="font-size:10px; font-weight:700; color:#64748b; text-transform:uppercase;">Signature Editor (Auto-Saved)</span>
+                        <div style="display:flex; align-items:center; gap:10px;">
+                            <label style="font-size:10.5px; color:#4f46e5; font-weight:600; cursor:pointer;">
+                                + Custom Logo
+                                <input type="file" accept="image/*" class="hidden" onchange="handleSigLogoUpload(event)">
+                            </label>
+                            <button type="button" onclick="resetDefaultSignature()" style="border:0; background:transparent; font-size:10.5px; color:#94a3b8; cursor:pointer;">Reset</button>
+                        </div>
+                    </div>
+
+                    <div>
+                        <div class="rte-toolbar">
+                            <button type="button" onmousedown="event.preventDefault(); execSigCmd('bold')" class="rte-btn" style="font-weight:700;">B</button>
+                            <button type="button" onmousedown="event.preventDefault(); execSigCmd('italic')" class="rte-btn" style="font-style:italic; font-family:Georgia, serif;">I</button>
+                            <button type="button" onmousedown="event.preventDefault(); execSigCmd('underline')" class="rte-btn" style="text-decoration:underline;">U</button>
+                            <span class="rte-sep"></span>
+                            <button type="button" onmousedown="event.preventDefault(); changeRichFontSize('sigPasteBox', -1)" class="rte-btn" style="font-weight:600;">A-</button>
+                            <button type="button" onmousedown="event.preventDefault(); changeRichFontSize('sigPasteBox', 1)" class="rte-btn" style="font-weight:600;">A+</button>
+                            <select onchange="applyExactFontSize('sigPasteBox', this.value); this.selectedIndex=0;" class="rte-select">
                                 <option value="">Size</option>
                                 <option value="8pt">8 pt</option>
                                 <option value="9pt">9 pt</option>
@@ -1162,12 +755,12 @@ HTML_UI = r"""<!DOCTYPE html>
                                 <option value="12pt">12 pt</option>
                                 <option value="14pt">14 pt</option>
                             </select>
-                            <span class="h-3 w-[1px] bg-slate-300 mx-0.5"></span>
-                            <input type="color" value="#1f4e79" onchange="applySigColor(this.value)" class="w-3.5 h-3.5 p-0 border-0 bg-transparent cursor-pointer">
-                            <button type="button" onmousedown="event.preventDefault(); execSigCmd('removeFormat'); onSettingChange();" class="ml-auto px-1.5 py-0.5 rounded hover:bg-white text-[10px] text-slate-500">Clear</button>
+                            <span class="rte-sep"></span>
+                            <input type="color" value="#1f4e79" onchange="applySigColor(this.value)" style="width:14px; height:14px; padding:0; border:0; background:transparent; cursor:pointer;">
+                            <button type="button" onmousedown="event.preventDefault(); execSigCmd('removeFormat'); onSettingChange();" class="rte-btn" style="margin-left:auto; color:#64748b; font-size:10.5px;">Clear</button>
                         </div>
 
-                        <div id="sigPasteBox" contenteditable="true" onblur="saveMemoryToDisk()" oninput="scheduleSigRender(true)" class="w-full min-h-[90px] max-h-48 overflow-y-auto border border-slate-300 rounded-b-lg p-2.5 bg-slate-50/50 focus:bg-white focus:ring-2 focus:ring-indigo-500 focus:outline-none text-[11px] leading-relaxed">
+                        <div id="sigPasteBox" contenteditable="true" onblur="saveMemoryToDisk()" oninput="scheduleSigRender(true)" class="rte-box" style="background:#f8fafc; font-size:11.5px;">
                             <p style="margin: 0 0 8px 0; color: #1f4e79; font-weight: bold;">Thanks and regards,</p>
                             <p style="margin: 0; color: #595959;">
                                 <span style="color: #2e75b6; font-weight: bold;">S.M. Masrakul Islam Medha</span> | Brand Executive, Strategic Brand Management | Beximco Pharmaceuticals PLC. | 19 Dhanmondi R/A, Road #7, Dhaka 1205 | Bangladesh
@@ -1176,56 +769,55 @@ HTML_UI = r"""<!DOCTYPE html>
                                 | <strong>Cell</strong> +88 <a href="tel:+8801760021915" style="color: #954f72; text-decoration: underline;">01760021915</a> | <strong>Fax</strong> <a href="tel:+880258613888" style="color: #954f72; text-decoration: underline;">+880 2 58613888</a> | <a href="mailto:mke@bpl.net" style="color: #0563c1; text-decoration: underline;">mke@bpl.net</a> | <a href="http://www.beximcopharma.com" style="color: #0563c1; text-decoration: underline;">www.beximcopharma.com</a>
                             </p>
                         </div>
+                    </div>
 
-                        <div class="flex items-center justify-between text-[10px] text-slate-500 bg-slate-50 px-2.5 py-1.5 rounded-md border border-slate-200/70">
-                            <label class="inline-flex items-center gap-1.5 cursor-pointer font-medium text-slate-600">
-                                <input type="checkbox" id="autoDetectLogo" checked onchange="onSettingChange()" class="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 w-3 h-3">
-                                Auto-show Beximco Pharma logo
-                            </label>
-                            <button id="clearCustomLogoBtn" onclick="clearCustomSigLogo()" class="hidden text-rose-600 hover:underline font-semibold">Remove Uploaded Logo</button>
-                        </div>
+                    <div class="sec-row" style="background:#f8fafc; padding:6px 10px; border-radius:6px; border:1px solid #e2e8f0; font-size:10.5px;">
+                        <label class="chk-label" style="font-size:10.5px; color:#475569;">
+                            <input type="checkbox" id="autoDetectLogo" checked onchange="onSettingChange()">
+                            <span>Auto-show Beximco Pharma logo</span>
+                        </label>
+                        <button type="button" id="clearCustomLogoBtn" onclick="clearCustomSigLogo()" class="hidden" style="border:0; background:transparent; color:#e11d48; font-weight:600; font-size:10.5px; cursor:pointer;">Remove Uploaded Logo</button>
                     </div>
                 </div>
             </div>
+        </div>
 
-            <div class="lg:col-span-7">
-                <div class="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
-                    <div class="bg-slate-800 text-slate-200 px-4 py-2.5 text-xs font-medium flex items-center justify-between">
-                        <div class="flex items-center space-x-2">
-                            <span class="w-2.5 h-2.5 rounded-full bg-rose-500 inline-block"></span>
-                            <span class="w-2.5 h-2.5 rounded-full bg-amber-400 inline-block"></span>
-                            <span class="w-2.5 h-2.5 rounded-full bg-emerald-500 inline-block"></span>
-                            <span class="ml-2 text-slate-300 font-semibold">Live Outlook Draft Preview</span>
-                        </div>
-                        <span class="text-[11px] text-slate-400">Edits to To/Cc are remembered per region</span>
-                    </div>
+        <!-- Right Column: Live Outlook Draft Preview -->
+        <div class="preview-card">
+            <div class="preview-topbar">
+                <div class="traffic-dots">
+                    <span class="dot-r"></span>
+                    <span class="dot-y"></span>
+                    <span class="dot-g"></span>
+                    <span style="margin-left:6px; font-weight:600; color:#cbd5e1;">Live Outlook Draft Preview</span>
+                </div>
+                <span style="font-size:11px; color:#94a3b8;">Edits to To/Cc are remembered per region</span>
+            </div>
 
-                    <div class="bg-slate-50/70 border-b border-slate-200 p-4 text-xs space-y-2">
-                        <div class="grid grid-cols-[55px_1fr] items-center">
-                            <span class="text-slate-400 font-medium">From</span>
-                            <span class="text-slate-700 font-medium px-2 py-0.5">SBM-(MKE)-S.M. Masrakul Islam Medha</span>
-                        </div>
-                        <div class="grid grid-cols-[55px_1fr] items-center">
-                            <span class="text-slate-400 font-medium">To</span>
-                            <input type="text" id="emailTo" oninput="saveCurrentRoutingEdit()" class="border border-slate-200 rounded-md px-2.5 py-1 w-full bg-white text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500 transition" value="">
-                        </div>
-                        <div class="grid grid-cols-[55px_1fr] items-center">
-                            <span class="text-slate-400 font-medium">Cc</span>
-                            <input type="text" id="emailCc" oninput="saveCurrentRoutingEdit()" class="border border-slate-200 rounded-md px-2.5 py-1 w-full bg-white text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500 transition" value="">
-                        </div>
-                        <div class="grid grid-cols-[55px_1fr] items-center pt-1.5 border-t border-slate-200/80">
-                            <span class="text-slate-400 font-medium">Subject</span>
-                            <div class="text-slate-900 font-bold text-sm px-2 py-0.5" id="emailSubject"></div>
-                        </div>
-                    </div>
+            <div class="preview-headers">
+                <div class="hdr-row">
+                    <span class="hdr-lbl">From</span>
+                    <span style="color:#334155; font-weight:500; padding:2px 6px;">SBM-(MKE)-S.M. Masrakul Islam Medha</span>
+                </div>
+                <div class="hdr-row">
+                    <span class="hdr-lbl">To</span>
+                    <input type="text" id="emailTo" oninput="saveCurrentRoutingEdit()" class="ctrl" value="">
+                </div>
+                <div class="hdr-row">
+                    <span class="hdr-lbl">Cc</span>
+                    <input type="text" id="emailCc" oninput="saveCurrentRoutingEdit()" class="ctrl" value="">
+                </div>
+                <div class="hdr-row hdr-subj">
+                    <span class="hdr-lbl">Subject</span>
+                    <div class="subj-val" id="emailSubject"></div>
+                </div>
+            </div>
 
-                    <div class="p-6 md:p-8 bg-white overflow-x-auto">
-                        <div class="email-body" id="emailBodyContent">
-                            <div id="dynamicBodyText" class="text-gray-900"></div>
-                            <div id="tableContainer"></div>
-                            <div id="signatureContainer"></div>
-                        </div>
-                    </div>
+            <div class="preview-body-wrap">
+                <div class="email-body" id="emailBodyContent">
+                    <div id="dynamicBodyText"></div>
+                    <div id="tableContainer"></div>
+                    <div id="signatureContainer"></div>
                 </div>
             </div>
         </div>
@@ -1243,6 +835,7 @@ HTML_UI = r"""<!DOCTYPE html>
         let sigRenderTimer = null;
         let lastSavedJson = "";
         let isBusy = false;
+        let desktopMemoryLoaded = false;
 
         function escapeHtml(str) {
             return String(str ?? '')
@@ -1296,6 +889,23 @@ HTML_UI = r"""<!DOCTYPE html>
             ]
         };
 
+        function showStatus(msg, isError = false) {
+            const toast = document.getElementById('statusToast');
+            const msgEl = document.getElementById('statusToastMsg');
+            if (!toast || !msgEl) return;
+            toast.className = isError ? 'toast error' : 'toast';
+            msgEl.innerText = msg;
+            clearTimeout(toast._hideTimer);
+            toast._hideTimer = setTimeout(() => { toast.classList.add('hidden'); }, 5500);
+        }
+
+        window.onerror = function(msg, src, line) {
+            showStatus(`UI Error (line ${line}): ${msg}`, true);
+        };
+        window.addEventListener('unhandledrejection', function(e) {
+            showStatus(`App Error: ${e.reason}`, true);
+        });
+
         function scheduleSaveMemory() {
             clearTimeout(saveTimer);
             saveTimer = setTimeout(saveMemoryToDisk, 800);
@@ -1344,10 +954,10 @@ HTML_UI = r"""<!DOCTYPE html>
             lastSavedJson = raw;
             try {
                 const p = JSON.parse(raw);
-                if (p.routingData) routingData = p.routingData;
-                if (p.subjectTemplate !== undefined) document.getElementById('subjectTemplate').value = p.subjectTemplate;
-                if (p.bodyHtml !== undefined) document.getElementById('bodyEditor').innerHTML = p.bodyHtml;
-                if (p.sigHtml !== undefined) document.getElementById('sigPasteBox').innerHTML = p.sigHtml;
+                if (p.routingData && typeof p.routingData === 'object') routingData = p.routingData;
+                if (p.subjectTemplate !== undefined && String(p.subjectTemplate).trim() !== "") document.getElementById('subjectTemplate').value = p.subjectTemplate;
+                if (p.bodyHtml !== undefined && String(p.bodyHtml).trim() !== "") document.getElementById('bodyEditor').innerHTML = p.bodyHtml;
+                if (p.sigHtml !== undefined && String(p.sigHtml).trim() !== "") document.getElementById('sigPasteBox').innerHTML = p.sigHtml;
                 if (p.includeSignature !== undefined) document.getElementById('includeSignature').checked = p.includeSignature;
                 if (p.autoDetectLogo !== undefined) document.getElementById('autoDetectLogo').checked = p.autoDetectLogo;
                 if (p.customSigLogoData) {
@@ -1411,17 +1021,10 @@ HTML_UI = r"""<!DOCTYPE html>
                 if (id === drawerId) el.classList.toggle('hidden');
                 else if (drawerId !== 'signatureEditorDrawer' && id !== 'signatureEditorDrawer') el.classList.add('hidden');
             });
-        }
-
-        function showStatus(msg, isError = false) {
-            const toast = document.getElementById('statusToast');
-            const msgEl = document.getElementById('statusToastMsg');
-            toast.className = `rounded-lg p-3 text-xs font-medium border flex items-center justify-between transition-all ${
-                isError ? 'bg-rose-50 text-rose-700 border-rose-200' : 'bg-emerald-50 text-emerald-700 border-emerald-200'
-            }`;
-            msgEl.innerText = msg;
-            toast.classList.remove('hidden');
-            setTimeout(() => { toast.classList.add('hidden'); }, 4500);
+            const tblOpen = !document.getElementById('tableUploadBubble').classList.contains('hidden');
+            const rtOpen = !document.getElementById('routingUploadBubble').classList.contains('hidden');
+            document.getElementById('btnTableBubble').classList.toggle('active', tblOpen);
+            document.getElementById('btnRoutingBubble').classList.toggle('active', rtOpen);
         }
 
         function execBodyCmd(cmd, val = null) {
@@ -1511,7 +1114,6 @@ HTML_UI = r"""<!DOCTYPE html>
             reader.onload = function(e) {
                 const img = new Image();
                 img.onload = function() {
-                    // Resize large logos so profile.json and emails stay lightweight
                     const maxH = 120;
                     const scale = img.height > maxH ? (maxH / img.height) : 1;
                     const canvas = document.createElement('canvas');
@@ -1574,7 +1176,6 @@ HTML_UI = r"""<!DOCTYPE html>
             return `<br><br><div style="font-family: ${fontFamily}; font-size: ${fontSize}; color: #595959; line-height: 1.45;">${rawHtml}${getAutoLogoHTML(plainText)}</div>`;
         }
 
-        // --- EXCEL UPLOAD VIA DIRECT NATIVE DISK PICKER (ZERO BASE64 LAG) ---
         async function applyParsedWorkbookResult(res) {
             if (!res || res.cancelled) return;
             if (!res.ok) {
@@ -1659,7 +1260,7 @@ HTML_UI = r"""<!DOCTYPE html>
         async function pickExcelFile() {
             if (isBusy) return;
             if (!(window.pywebview && window.pywebview.api && window.pywebview.api.pick_and_parse_excel)) {
-                showStatus("Desktop bridge is still initializing. Please wait 1 second and try again.", true);
+                showStatus("Desktop bridge is not ready yet. Please wait 1 second and click again.", true);
                 return;
             }
             isBusy = true;
@@ -1716,7 +1317,10 @@ HTML_UI = r"""<!DOCTYPE html>
 
         async function pickRoutingFile() {
             if (isBusy) return;
-            if (!(window.pywebview && window.pywebview.api && window.pywebview.api.pick_and_parse_routing)) return;
+            if (!(window.pywebview && window.pywebview.api && window.pywebview.api.pick_and_parse_routing)) {
+                showStatus("Desktop bridge is not ready yet.", true);
+                return;
+            }
             isBusy = true;
             try {
                 const res = await window.pywebview.api.pick_and_parse_routing();
@@ -1748,7 +1352,7 @@ HTML_UI = r"""<!DOCTYPE html>
 
         function generateTableHTML(region, fontFamily, tableFontSize) {
             const data = tableData[region];
-            if (!data || data.length === 0) return "<p class='text-rose-600 italic'>No data available for this region.</p>";
+            if (!data || data.length === 0) return "<p style='color:#e11d48; font-style:italic;'>No data available for this region.</p>";
 
             const excludeKeys = ['to', 'cc', 'isredrow', 'cc: zsi', 'fixed cc', '_styles'];
             const columns = regionHeaders[region] || Object.keys(data[0]).filter(key => !excludeKeys.includes(key.toLowerCase().trim()));
@@ -1782,7 +1386,6 @@ HTML_UI = r"""<!DOCTYPE html>
             const explicitMerges = regionExplicitMerges[region] || [];
 
             if (mergeEnabled) {
-                // 1. Safely apply & clamp exact 2D merges from Excel so skipped rows/columns never corrupt spans
                 for (let r = 0; r < data.length; r++) {
                     const mRow = explicitMerges[r] || {};
                     for (let cIdx = 0; cIdx < columns.length; cIdx++) {
@@ -1817,7 +1420,6 @@ HTML_UI = r"""<!DOCTYPE html>
                     }
                 }
 
-                // 2. Smart horizontal merge per row for repeated status phrases (e.g. "No PB selected")
                 for (let r = 0; r < data.length; r++) {
                     let cIdx = 0;
                     while (cIdx < columns.length) {
@@ -1842,7 +1444,6 @@ HTML_UI = r"""<!DOCTYPE html>
                     }
                 }
 
-                // 3. Vertical merge strictly for hierarchy columns (RSE, ASE, Specialty)
                 const hierarchyCols = new Set(['rse', 'region', 'ase', 'specialty', 'speciality', 'zone', 'territory']);
                 columns.forEach((col, cIdx) => {
                     if (!hierarchyCols.has(col.toLowerCase())) return;
@@ -2118,7 +1719,7 @@ HTML_UI = r"""<!DOCTYPE html>
             ta.value = text;
             document.body.appendChild(ta);
             ta.select();
-            document.execCommand('copy');
+            try { document.execCommand('copy'); } catch (e) {}
             document.body.removeChild(ta);
             showFeedback();
         }
@@ -2129,7 +1730,7 @@ HTML_UI = r"""<!DOCTYPE html>
             range.selectNodeContents(el);
             sel.removeAllRanges();
             sel.addRange(range);
-            document.execCommand('copy');
+            try { document.execCommand('copy'); } catch (e) {}
             sel.removeAllRanges();
             showFeedback();
         }
@@ -2164,11 +1765,6 @@ HTML_UI = r"""<!DOCTYPE html>
                 showStatus("No data available to export.", true);
                 return;
             }
-            if (typeof JSZip === 'undefined') {
-                showStatus("JSZip library is not loaded. Check your internet connection.", true);
-                return;
-            }
-            const zip = new JSZip();
             const dateShort = document.getElementById('shortDate').value || "";
             const dateLong = document.getElementById('longDate').value || "";
             const subjectTemplate = document.getElementById('subjectTemplate').value || "";
@@ -2178,6 +1774,7 @@ HTML_UI = r"""<!DOCTYPE html>
             const tableFontSize = document.getElementById('tableFontSize')?.value || "10.5pt";
             const emailStyles = buildEmailStyles(fontFamily, bodyFontSize, tableFontSize);
 
+            const files = [];
             for (const region in tableData) {
                 const data = tableData[region];
                 if (!data || data.length === 0) continue;
@@ -2203,24 +1800,19 @@ HTML_UI = r"""<!DOCTYPE html>
                     ``,
                     fullHtml
                 ].join('\r\n');
-                zip.file(`${finalSubject.replace(/[^a-z0-9]/gi, '_').substring(0, 150)}_${region}.eml`, emlContent);
+                files.push({
+                    name: `${finalSubject.replace(/[^a-z0-9]/gi, '_').substring(0, 150)}_${region}.eml`,
+                    content: emlContent
+                });
             }
 
             const zipName = `Batch_Emails_${dateShort.replace(/\./g, '_')}.zip`;
-            if (window.pywebview && window.pywebview.api) {
-                const b64 = await zip.generateAsync({ type: "base64" });
-                const res = await window.pywebview.api.save_base64_file(zipName, b64);
-                if (res) showStatus("Saved Batch ZIP file!");
+            if (window.pywebview && window.pywebview.api && window.pywebview.api.save_batch_zip) {
+                const res = await window.pywebview.api.save_batch_zip(zipName, JSON.stringify(files));
+                if (res && res.ok) showStatus(`Saved Batch ZIP with ${res.count} email(s)!`);
+                else if (res && !res.cancelled) showStatus(res.error || "ZIP export failed.", true);
             } else {
-                const content = await zip.generateAsync({ type: "blob" });
-                const url = URL.createObjectURL(content);
-                const a = document.createElement('a');
-                a.href = url;
-                a.download = zipName;
-                document.body.appendChild(a);
-                a.click();
-                document.body.removeChild(a);
-                URL.revokeObjectURL(url);
+                showStatus("Desktop ZIP export requires the Windows .exe app.", true);
             }
         }
 
@@ -2237,34 +1829,783 @@ HTML_UI = r"""<!DOCTYPE html>
             document.getElementById('longDate').value = `${today.getDate()} ${months[today.getMonth()]} ${today.getFullYear()}`;
         }
 
-        let desktopMemoryLoaded = false;
-
         async function syncDesktopMemory() {
-            const hasDesktopApi = Boolean(window.pywebview && window.pywebview.api);
             if (desktopMemoryLoaded) return;
-            if (hasDesktopApi) desktopMemoryLoaded = true;
+            const hasDesktopApi = Boolean(window.pywebview && window.pywebview.api);
+            if (!hasDesktopApi) return;
+            desktopMemoryLoaded = true;
+            const badge = document.getElementById('memoryBadge');
+            try {
+                if (window.pywebview.api.ping) await window.pywebview.api.ping();
+                if (badge) {
+                    badge.innerText = "Windows Desktop Ready";
+                    badge.classList.add('ready');
+                }
+            } catch (e) {}
             await loadMemoryFromDisk();
             renderEmail();
         }
 
-        window.addEventListener('DOMContentLoaded', () => {
+        // Boot UI immediately (no waiting for external CDNs or onload events)
+        try {
             initializeDates();
             renderEmail();
-            if (window.pywebview && window.pywebview.api) {
-                syncDesktopMemory();
-            }
-        });
+        } catch (bootErr) {
+            showStatus("Startup render error: " + bootErr, true);
+        }
 
         window.addEventListener('pywebviewready', syncDesktopMemory);
-        window.onload = function() {
-            setTimeout(() => {
-                if (!desktopMemoryLoaded) syncDesktopMemory();
-            }, 350);
-        };
+        (function waitForBridge(attempt) {
+            if (desktopMemoryLoaded) return;
+            if (window.pywebview && window.pywebview.api) {
+                syncDesktopMemory();
+            } else if (attempt < 40) {
+                setTimeout(() => waitForBridge(attempt + 1), 150);
+            }
+        })(0);
     </script>
 </body>
 </html>
 """
+
+
+# ==============================================================================
+# EXCEL PARSING ENGINE (OPENPYXL + THEME COLORS + SAFE DISPLAYFORMAT COM)
+# ==============================================================================
+DEFAULT_OFFICE_THEME = [
+    "FFFFFF",  # 0: lt1
+    "000000",  # 1: dk1
+    "E7E6E6",  # 2: lt2
+    "44546A",  # 3: dk2
+    "4472C4",  # 4: accent1
+    "ED7D31",  # 5: accent2
+    "A5A5A5",  # 6: accent3
+    "FFC000",  # 7: accent4
+    "5B9BD5",  # 8: accent5
+    "70AD47",  # 9: accent6
+    "0563C1",  # 10: hlink
+    "954F72",  # 11: folHlink
+]
+
+
+def _extract_theme_colors(xlsx_path):
+    """Read xl/theme/theme1.xml from an .xlsx/.xlsm archive for accurate theme colors."""
+    colors = list(DEFAULT_OFFICE_THEME)
+    slot_order = [
+        "lt1", "dk1", "lt2", "dk2",
+        "accent1", "accent2", "accent3", "accent4", "accent5", "accent6",
+        "hlink", "folHlink",
+    ]
+    try:
+        with zipfile.ZipFile(xlsx_path, "r") as zf:
+            if "xl/theme/theme1.xml" not in zf.namelist():
+                return colors
+            root = ET.fromstring(zf.read("xl/theme/theme1.xml"))
+            clr_scheme = None
+            for elem in root.iter():
+                if elem.tag.endswith("clrScheme"):
+                    clr_scheme = elem
+                    break
+            if clr_scheme is None:
+                return colors
+            for idx, slot in enumerate(slot_order):
+                for child in clr_scheme:
+                    if child.tag.endswith(slot):
+                        for sub in child:
+                            val = sub.attrib.get("lastClr") or sub.attrib.get("val")
+                            if val and re.match(r"^[0-9A-Fa-f]{6}$", val):
+                                colors[idx] = val.upper()
+                        break
+    except Exception:
+        pass
+    return colors
+
+
+def _apply_tint(hex_rgb, tint):
+    """Apply OOXML HLS luminance tint (-1.0 to +1.0) to a 6-char hex RGB color."""
+    if not hex_rgb or len(hex_rgb) != 6 or not tint:
+        return hex_rgb
+    try:
+        r = int(hex_rgb[0:2], 16) / 255.0
+        g = int(hex_rgb[2:4], 16) / 255.0
+        b = int(hex_rgb[4:6], 16) / 255.0
+        h, l, s = colorsys.rgb_to_hls(r, g, b)
+        if tint < 0:
+            l = l * (1.0 + tint)
+        else:
+            l = l * (1.0 - tint) + tint
+        l = max(0.0, min(1.0, l))
+        nr, ng, nb = colorsys.hls_to_rgb(h, l, s)
+        return f"{int(round(nr * 255)):02X}{int(round(ng * 255)):02X}{int(round(nb * 255)):02X}"
+    except Exception:
+        return hex_rgb
+
+
+def _resolve_openpyxl_color(color_obj, theme_colors, is_fill=False):
+    """Resolve an openpyxl Color object (rgb, theme+tint, or indexed) to #RRGGBB."""
+    if color_obj is None:
+        return None
+    ctype = getattr(color_obj, "type", None)
+    hex6 = None
+
+    if ctype == "rgb":
+        raw = str(getattr(color_obj, "rgb", "") or "")
+        if len(raw) == 8:
+            if is_fill and raw.upper() == "00000000":
+                return None
+            hex6 = raw[2:].upper()
+        elif len(raw) == 6:
+            hex6 = raw.upper()
+    elif ctype == "theme":
+        t_idx = getattr(color_obj, "theme", None)
+        if isinstance(t_idx, int) and 0 <= t_idx < len(theme_colors):
+            base = theme_colors[t_idx]
+            tint = getattr(color_obj, "tint", 0.0) or 0.0
+            hex6 = _apply_tint(base, tint)
+    elif ctype == "indexed":
+        idx = getattr(color_obj, "indexed", None)
+        if isinstance(idx, int) and 0 <= idx < len(COLOR_INDEX):
+            raw = str(COLOR_INDEX[idx] or "")
+            if len(raw) == 8:
+                if is_fill and raw.upper() == "00000000":
+                    return None
+                hex6 = raw[2:].upper()
+            elif len(raw) == 6:
+                hex6 = raw.upper()
+
+    if hex6 and re.match(r"^[0-9A-F]{6}$", hex6):
+        return f"#{hex6}"
+    return None
+
+
+def _ole_color_to_hex(ole_val):
+    """Convert Windows OLE BGR color integer to #RRGGBB."""
+    try:
+        v = int(ole_val)
+        if v < 0:
+            return None
+        r = v & 0xFF
+        g = (v >> 8) & 0xFF
+        b = (v >> 16) & 0xFF
+        return f"#{r:02X}{g:02X}{b:02X}"
+    except Exception:
+        return None
+
+
+def _format_cell_value(val, number_format=""):
+    """Format Excel cell values cleanly for display in the HTML email table."""
+    if val is None:
+        return ""
+    if isinstance(val, datetime.datetime):
+        if val.hour == 0 and val.minute == 0 and val.second == 0:
+            return val.strftime("%d-%b-%y")
+        return val.strftime("%d-%b-%y %H:%M")
+    if isinstance(val, datetime.date):
+        return val.strftime("%d-%b-%y")
+    if isinstance(val, bool):
+        return "TRUE" if val else "FALSE"
+    if isinstance(val, (int, float)):
+        if "%" in str(number_format or ""):
+            pct = val * 100.0
+            return f"{int(round(pct))}%" if abs(pct - round(pct)) < 1e-6 else f"{pct:.1f}%"
+        if isinstance(val, float):
+            if abs(val - round(val)) < 1e-9:
+                return int(round(val))
+            return round(val, 2)
+        return val
+    return str(val).strip()
+
+
+def _extract_cell_style_openpyxl(cell, theme_colors):
+    """Extract fill, font color, bold, italic, and horizontal alignment from an openpyxl cell."""
+    style = {}
+    try:
+        fill = cell.fill
+        if fill and getattr(fill, "fill_type", None) not in (None, "none"):
+            bg = _resolve_openpyxl_color(fill.fgColor, theme_colors, is_fill=True)
+            if not bg:
+                bg = _resolve_openpyxl_color(fill.start_color, theme_colors, is_fill=True)
+            if bg:
+                style["bg"] = bg
+    except Exception:
+        pass
+
+    try:
+        font = cell.font
+        if font:
+            fg = _resolve_openpyxl_color(font.color, theme_colors, is_fill=False)
+            if fg:
+                style["color"] = fg
+            if font.bold:
+                style["bold"] = True
+            if font.italic:
+                style["italic"] = True
+    except Exception:
+        pass
+
+    try:
+        align = cell.alignment
+        if align and align.horizontal in ("left", "center", "right"):
+            style["align"] = align.horizontal
+    except Exception:
+        pass
+
+    return style
+
+
+def _build_structured_regions(grid, styles_grid, raw_merges, active_sheet):
+    """
+    Convert a 2D cell grid + styles + merged cell ranges into the region-grouped
+    structure expected by the desktop HTML UI.
+    """
+    num_rows = len(grid)
+    num_cols = max((len(r) for r in grid), default=0)
+    if num_rows == 0 or num_cols == 0:
+        return {}, {}, {}, {}, {}, {}
+
+    # Track explicit merges on the unrolled grid: (r, c) -> {"rs": int, "cs": int} or {"covered": True}
+    merge_meta = {}
+    for (r0, c0, r1, c1) in raw_merges:
+        if r0 < 0 or c0 < 0 or r0 >= num_rows or c0 >= num_cols:
+            continue
+        r1 = min(r1, num_rows - 1)
+        c1 = min(c1, num_cols - 1)
+        top_val = grid[r0][c0]
+        top_style = styles_grid[r0][c0] if r0 < len(styles_grid) and c0 < len(styles_grid[r0]) else {}
+        rs = (r1 - r0) + 1
+        cs = (c1 - c0) + 1
+        if rs > 1 or cs > 1:
+            merge_meta[(r0, c0)] = {"rs": rs, "cs": cs}
+        for rr in range(r0, r1 + 1):
+            for cc in range(c0, c1 + 1):
+                if rr == r0 and cc == c0:
+                    continue
+                merge_meta[(rr, cc)] = {"covered": True}
+                # Unroll vertical merges; avoid overwriting horizontal-only note/total rows
+                if not (rr == r0 and r1 == r0):
+                    grid[rr][cc] = top_val
+                    if top_style and not styles_grid[rr][cc]:
+                        styles_grid[rr][cc] = dict(top_style)
+
+    # Locate primary header row containing RSE or Region
+    header_row_idx = -1
+    for r in range(num_rows):
+        lowered = [str(v).strip().lower() for v in grid[r]]
+        if "rse" in lowered or "region" in lowered:
+            header_row_idx = r
+            break
+
+    # Fallback: if no RSE/Region column exists, locate a row with ASE/MPE/T.Code
+    if header_row_idx == -1:
+        for r in range(num_rows):
+            lowered = [str(v).strip().lower() for v in grid[r]]
+            if any(k in lowered for k in ("ase", "mpe", "t.code", "territory")):
+                header_row_idx = r
+                break
+
+    if header_row_idx == -1:
+        return {}, {}, {}, {}, {}, {}
+
+    raw_headers = grid[header_row_idx]
+    valid_col_indices = []
+    headers = []
+    seen_headers = {}
+    for c_idx, h in enumerate(raw_headers):
+        clean_h = str(h or "").strip()
+        if clean_h != "":
+            # Deduplicate identical column headers safely
+            if clean_h in seen_headers:
+                seen_headers[clean_h] += 1
+                unique_h = f"{clean_h} ({seen_headers[clean_h]})"
+            else:
+                seen_headers[clean_h] = 1
+                unique_h = clean_h
+            valid_col_indices.append(c_idx)
+            headers.append(unique_h)
+
+    if not headers:
+        return {}, {}, {}, {}, {}, {}
+
+    rse_idx = next((i for i, h in enumerate(headers) if h.lower() in ("rse", "region")), -1)
+    ase_idx = next((i for i, h in enumerate(headers) if h.lower() == "ase"), -1)
+    mpe_idx = next((i for i, h in enumerate(headers) if h.lower() in ("mpe", "t.code", "territory")), -1)
+    spec_idx = next((i for i, h in enumerate(headers) if "specialt" in h.lower()), -1)
+
+    exclude_display = {"to", "cc", "cc: zsi", "fixed cc"}
+    display_cols = [h for h in headers if h.lower().strip() not in exclude_display]
+
+    # Header styles from the primary header row
+    base_header_styles = {}
+    for i, col_name in enumerate(headers):
+        orig_c = valid_col_indices[i]
+        st = styles_grid[header_row_idx][orig_c] if orig_c < len(styles_grid[header_row_idx]) else {}
+        if st:
+            base_header_styles[col_name] = {
+                "bg": st.get("bg", "#ffffff"),
+                "color": st.get("color", "#000000"),
+                "align": st.get("align", "center"),
+            }
+
+    table_data = {}
+    region_notes = {}
+    region_headers = {}
+    region_header_styles = {}
+    region_explicit_merges = {}
+    extracted_routing = {}
+
+    last_region = ""
+    last_ase = ""
+    last_spec = ""
+
+    for r in range(header_row_idx + 1, num_rows):
+        row_cells = [grid[r][c] if c < len(grid[r]) else "" for c in valid_col_indices]
+        if all(str(v).strip() == "" for v in row_cells):
+            continue
+
+        first_str = str(row_cells[0]).strip()
+        first_lower = first_str.lower()
+
+        # Skip repeated table header rows in stacked multi-block sheets
+        if first_lower in ("rse", "region") or (rse_idx == -1 and first_lower == headers[0].lower()):
+            last_region = ""
+            last_ase = ""
+            last_spec = ""
+            continue
+
+        # Skip Excel built-in Total rows
+        if first_lower == "total" or first_lower.endswith(" total") or first_lower.startswith("grand total"):
+            continue
+
+        # Capture footer/note rows (e.g. "Did not Select any RS PB")
+        if (
+            "did not select" in first_lower
+            or first_lower.startswith("note")
+            or (rse_idx == 0 and len(first_str) > 12 and last_region)
+        ):
+            detail = next((str(v).strip() for v in row_cells[1:] if str(v).strip() != ""), "")
+            if last_region:
+                region_notes.setdefault(last_region, []).append({
+                    "label": first_str,
+                    "detail": detail,
+                })
+            continue
+
+        mpe_val = str(row_cells[mpe_idx]).strip() if mpe_idx != -1 else ""
+        ase_val = str(row_cells[ase_idx]).strip() if ase_idx != -1 else ""
+
+        if rse_idx != -1:
+            region_val = str(row_cells[rse_idx]).strip()
+        else:
+            # Infer region from ASE/MPE 2-char code or sheet name
+            probe = ase_val or mpe_val
+            if probe and re.match(r"^[A-Za-z]\d{2,}", probe):
+                region_val = probe[:2].upper()
+            else:
+                region_val = active_sheet
+
+        # Infer region if top cell of a block was unmerged
+        if not region_val and mpe_val and re.match(r"^[A-Za-z]\d{2,}", mpe_val):
+            prefix = mpe_val[:2].upper()
+            region_val = last_region if (last_region and prefix == last_region.upper()) else prefix
+
+        if not region_val:
+            continue
+
+        if region_val != last_region:
+            last_ase = ""
+            last_spec = ""
+        last_region = region_val
+
+        row_obj = {}
+        row_styles = {}
+        row_merge_map = {}
+
+        for i, h in enumerate(headers):
+            val = row_cells[i]
+            orig_c = valid_col_indices[i]
+
+            if i == ase_idx:
+                if str(val).strip() != "":
+                    last_ase = str(val).strip()
+                elif last_ase and mpe_val and mpe_val.upper().startswith(last_ase[:3].upper()):
+                    val = last_ase
+            if i == spec_idx:
+                if str(val).strip() != "":
+                    last_spec = str(val).strip()
+                elif last_spec:
+                    val = last_spec
+
+            row_obj[h] = val
+            st = styles_grid[r][orig_c] if orig_c < len(styles_grid[r]) else {}
+            if st:
+                row_styles[h] = dict(st)
+            if (r, orig_c) in merge_meta:
+                row_merge_map[h] = dict(merge_meta[(r, orig_c)])
+
+        # Extract optional To / CC routing embedded in the sheet
+        to_val = row_obj.get("To") or row_obj.get("TO")
+        if to_val and str(to_val).strip():
+            extracted_routing.setdefault(region_val, {})["to"] = str(to_val).strip()
+
+        cc_parts = []
+        if row_obj.get("CC: ZSI") and str(row_obj["CC: ZSI"]).strip():
+            cc_parts.append(str(row_obj["CC: ZSI"]).strip())
+        if row_obj.get("Fixed CC") and str(row_obj["Fixed CC"]).strip():
+            cc_parts.append(str(row_obj["Fixed CC"]).strip())
+        if cc_parts:
+            extracted_routing.setdefault(region_val, {})["cc"] = "; ".join(cc_parts)
+        elif row_obj.get("CC") or row_obj.get("Cc"):
+            cc_v = str(row_obj.get("CC") or row_obj.get("Cc")).strip()
+            if cc_v:
+                extracted_routing.setdefault(region_val, {})["cc"] = cc_v
+
+        remarks_lower = str(row_obj.get("Remarks", "")).lower()
+        row_obj["isRedRow"] = ("0 steps" in remarks_lower) or ("immediate attention" in remarks_lower)
+        row_obj["_styles"] = row_styles
+
+        table_data.setdefault(region_val, []).append(row_obj)
+        region_explicit_merges.setdefault(region_val, []).append(row_merge_map)
+        if region_val not in region_headers:
+            region_headers[region_val] = list(display_cols)
+            region_header_styles[region_val] = dict(base_header_styles)
+
+    return (
+        table_data,
+        region_notes,
+        region_headers,
+        region_header_styles,
+        region_explicit_merges,
+        extracted_routing,
+    )
+
+
+def _enhance_styles_with_com(file_path, sheet_name, styles_grid, max_r, max_c):
+    """
+    Optional fast DisplayFormat pass via Excel COM for worksheets that contain
+    conditional formatting rules. Safely skipped if COM is unavailable or errors out.
+    """
+    if not HAS_WIN32COM or (max_r * max_c) > 1500:
+        return False
+    excel = None
+    wb = None
+    with COM_LOCK:
+        pythoncom.CoInitialize()
+        try:
+            excel = win32com.client.DispatchEx("Excel.Application")
+            excel.Visible = False
+            excel.DisplayAlerts = False
+            excel.ScreenUpdating = False
+            excel.EnableEvents = False
+            try:
+                excel.AutomationSecurity = 3  # msoAutomationSecurityForceDisable
+            except Exception:
+                pass
+            wb = excel.Workbooks.Open(
+                os.path.abspath(file_path),
+                UpdateLinks=0,
+                ReadOnly=True,
+                IgnoreReadOnlyRecommended=True,
+            )
+            ws = wb.Worksheets(sheet_name)
+            for r in range(1, max_r + 1):
+                for c in range(1, max_c + 1):
+                    cell = ws.Cells(r, c)
+                    df = cell.DisplayFormat
+                    st = styles_grid[r - 1][c - 1]
+                    try:
+                        # xlPatternNone = -4142
+                        if df.Interior.Pattern != -4142:
+                            bg = _ole_color_to_hex(df.Interior.Color)
+                            if bg:
+                                st["bg"] = bg
+                    except Exception:
+                        pass
+                    try:
+                        fg = _ole_color_to_hex(df.Font.Color)
+                        if fg:
+                            st["color"] = fg
+                        if df.Font.Bold:
+                            st["bold"] = True
+                        if df.Font.Italic:
+                            st["italic"] = True
+                    except Exception:
+                        pass
+            return True
+        except Exception:
+            return False
+        finally:
+            try:
+                if wb is not None:
+                    wb.Close(SaveChanges=False)
+            except Exception:
+                pass
+            try:
+                if excel is not None:
+                    excel.Quit()
+            except Exception:
+                pass
+            pythoncom.CoUninitialize()
+
+
+def _parse_with_com_only(file_path, sheet_name=None):
+    """Fallback Excel parser via COM for legacy .xls files."""
+    if not HAS_WIN32COM:
+        return {"ok": False, "error": "Legacy .xls files require Microsoft Excel (pywin32). Please save as .xlsx."}
+    excel = None
+    wb = None
+    with COM_LOCK:
+        pythoncom.CoInitialize()
+        try:
+            excel = win32com.client.DispatchEx("Excel.Application")
+            excel.Visible = False
+            excel.DisplayAlerts = False
+            excel.ScreenUpdating = False
+            excel.EnableEvents = False
+            try:
+                excel.AutomationSecurity = 3
+            except Exception:
+                pass
+            wb = excel.Workbooks.Open(
+                os.path.abspath(file_path),
+                UpdateLinks=0,
+                ReadOnly=True,
+                IgnoreReadOnlyRecommended=True,
+            )
+            sheet_names = [ws.Name for ws in wb.Worksheets]
+            active_sheet = sheet_name if (sheet_name and sheet_name in sheet_names) else sheet_names[0]
+            ws = wb.Worksheets(active_sheet)
+            used = ws.UsedRange
+            max_r = min(int(used.Rows.Count), 400)
+            max_c = min(int(used.Columns.Count), 30)
+            start_r = int(used.Row)
+            start_c = int(used.Column)
+
+            raw_vals = used.Value
+            if not isinstance(raw_vals, tuple):
+                raw_vals = ((raw_vals,),)
+            elif raw_vals and not isinstance(raw_vals[0], tuple):
+                raw_vals = (raw_vals,)
+
+            grid = []
+            styles_grid = []
+            raw_merges = []
+            seen_merge_addrs = set()
+
+            for r_off in range(max_r):
+                row_vals = []
+                row_styles = []
+                src_row = raw_vals[r_off] if r_off < len(raw_vals) else ()
+                for c_off in range(max_c):
+                    v = src_row[c_off] if c_off < len(src_row) else ""
+                    row_vals.append(_format_cell_value(v))
+                    st = {}
+                    if max_r * max_c <= 1500:
+                        cell = ws.Cells(start_r + r_off, start_c + c_off)
+                        try:
+                            if cell.MergeCells:
+                                ma = cell.MergeArea
+                                addr = ma.Address
+                                if addr not in seen_merge_addrs:
+                                    seen_merge_addrs.add(addr)
+                                    raw_merges.append((
+                                        int(ma.Row) - start_r,
+                                        int(ma.Column) - start_c,
+                                        int(ma.Row) + int(ma.Rows.Count) - 1 - start_r,
+                                        int(ma.Column) + int(ma.Columns.Count) - 1 - start_c,
+                                    ))
+                        except Exception:
+                            pass
+                        try:
+                            df = cell.DisplayFormat
+                            if df.Interior.Pattern != -4142:
+                                bg = _ole_color_to_hex(df.Interior.Color)
+                                if bg:
+                                    st["bg"] = bg
+                            fg = _ole_color_to_hex(df.Font.Color)
+                            if fg:
+                                st["color"] = fg
+                            if df.Font.Bold:
+                                st["bold"] = True
+                            if df.Font.Italic:
+                                st["italic"] = True
+                        except Exception:
+                            pass
+                    row_styles.append(st)
+                grid.append(row_vals)
+                styles_grid.append(row_styles)
+
+            (
+                table_data,
+                region_notes,
+                region_headers,
+                region_header_styles,
+                region_explicit_merges,
+                extracted_routing,
+            ) = _build_structured_regions(grid, styles_grid, raw_merges, active_sheet)
+
+            return {
+                "ok": True,
+                "sheetNames": sheet_names,
+                "activeSheet": active_sheet,
+                "tableData": table_data,
+                "regionNotes": region_notes,
+                "regionHeaders": region_headers,
+                "regionHeaderStyles": region_header_styles,
+                "regionExplicitMerges": region_explicit_merges,
+                "extractedRouting": extracted_routing,
+                "engineUsed": "Excel DisplayFormat COM",
+            }
+        except Exception as e:
+            return {"ok": False, "error": f"Excel COM parse failed: {e}"}
+        finally:
+            try:
+                if wb is not None:
+                    wb.Close(SaveChanges=False)
+            except Exception:
+                pass
+            try:
+                if excel is not None:
+                    excel.Quit()
+            except Exception:
+                pass
+            pythoncom.CoUninitialize()
+
+
+def parse_excel_file_smart(file_path, sheet_name=None):
+    """
+    Fast, crash-proof Excel parser:
+    - Uses openpyxl + xl/theme/theme1.xml for instant .xlsx/.xlsm parsing with exact fills/fonts/merges.
+    - Enhances with Excel DisplayFormat COM only when conditional formatting is present on compact tables.
+    - Falls back to Excel COM for legacy .xls files.
+    """
+    ext = os.path.splitext(file_path)[1].lower()
+    if ext == ".xls" or not HAS_OPENPYXL:
+        return _parse_with_com_only(file_path, sheet_name)
+
+    theme_colors = _extract_theme_colors(file_path)
+    wb = openpyxl.load_workbook(file_path, data_only=True)
+    try:
+        sheet_names = list(wb.sheetnames)
+        if not sheet_names:
+            return {"ok": False, "error": "Workbook contains no worksheets."}
+        active_sheet = sheet_name if (sheet_name and sheet_name in sheet_names) else sheet_names[0]
+        ws = wb[active_sheet]
+
+        max_r = min(ws.max_row or 0, 2000)
+        max_c = min(ws.max_column or 0, 50)
+        if max_r == 0 or max_c == 0:
+            return {"ok": False, "error": f"Worksheet '{active_sheet}' is empty."}
+
+        grid = []
+        styles_grid = []
+        for r in range(1, max_r + 1):
+            row_vals = []
+            row_styles = []
+            for c in range(1, max_c + 1):
+                cell = ws.cell(row=r, column=c)
+                row_vals.append(_format_cell_value(cell.value, cell.number_format))
+                row_styles.append(_extract_cell_style_openpyxl(cell, theme_colors))
+            grid.append(row_vals)
+            styles_grid.append(row_styles)
+
+        raw_merges = []
+        for m_range in ws.merged_cells.ranges:
+            min_col, min_row, max_col, max_row = m_range.bounds
+            raw_merges.append((min_row - 1, min_col - 1, max_row - 1, max_col - 1))
+
+        has_cf = len(getattr(ws, "conditional_formatting", [])) > 0
+    finally:
+        try:
+            wb.close()
+        except Exception:
+            pass
+
+    engine_used = "openpyxl + Theme Colors"
+    if has_cf and HAS_WIN32COM and (max_r * max_c) <= 1500:
+        if _enhance_styles_with_com(file_path, active_sheet, styles_grid, max_r, max_c):
+            engine_used = "Excel DisplayFormat"
+
+    (
+        table_data,
+        region_notes,
+        region_headers,
+        region_header_styles,
+        region_explicit_merges,
+        extracted_routing,
+    ) = _build_structured_regions(grid, styles_grid, raw_merges, active_sheet)
+
+    return {
+        "ok": True,
+        "sheetNames": sheet_names,
+        "activeSheet": active_sheet,
+        "tableData": table_data,
+        "regionNotes": region_notes,
+        "regionHeaders": region_headers,
+        "regionHeaderStyles": region_header_styles,
+        "regionExplicitMerges": region_explicit_merges,
+        "extractedRouting": extracted_routing,
+        "engineUsed": engine_used,
+    }
+
+
+def parse_routing_excel_file(file_path):
+    """Parse a Routing (.xlsx/.xlsm) file containing RSE/Region, To, CC: ZSI, Fixed CC, or CC."""
+    if not HAS_OPENPYXL:
+        return {"ok": False, "error": "openpyxl is required to read routing files."}
+
+    wb = openpyxl.load_workbook(file_path, data_only=True, read_only=True)
+    try:
+        ws = wb[wb.sheetnames[0]]
+        rows = list(ws.iter_rows(values_only=True))
+    finally:
+        try:
+            wb.close()
+        except Exception:
+            pass
+
+    if not rows:
+        return {"ok": False, "error": "Routing file is empty."}
+
+    header_idx = -1
+    for idx, row in enumerate(rows[:25]):
+        lowered = [str(v or "").strip().lower() for v in row]
+        if "rse" in lowered or "region" in lowered:
+            header_idx = idx
+            break
+
+    if header_idx == -1:
+        return {"ok": False, "error": "Routing file must contain an 'RSE' or 'Region' column header."}
+
+    headers = [str(h or "").strip() for h in rows[header_idx]]
+    rse_i = next((i for i, h in enumerate(headers) if h.lower() in ("rse", "region")), -1)
+    to_i = next((i for i, h in enumerate(headers) if h.lower() == "to"), -1)
+    zsi_i = next((i for i, h in enumerate(headers) if "zsi" in h.lower()), -1)
+    fix_i = next((i for i, h in enumerate(headers) if "fixed" in h.lower()), -1)
+    cc_i = next((i for i, h in enumerate(headers) if h.lower() == "cc"), -1)
+
+    routing = {}
+    count = 0
+    for row in rows[header_idx + 1:]:
+        if rse_i >= len(row):
+            continue
+        reg = str(row[rse_i] or "").strip()
+        if not reg:
+            continue
+        entry = routing.setdefault(reg, {})
+        if to_i != -1 and to_i < len(row) and row[to_i]:
+            entry["to"] = str(row[to_i]).strip()
+        ccs = []
+        if zsi_i != -1 and zsi_i < len(row) and row[zsi_i]:
+            ccs.append(str(row[zsi_i]).strip())
+        if fix_i != -1 and fix_i < len(row) and row[fix_i]:
+            ccs.append(str(row[fix_i]).strip())
+        if ccs:
+            entry["cc"] = "; ".join(ccs)
+        elif cc_i != -1 and cc_i < len(row) and row[cc_i]:
+            entry["cc"] = str(row[cc_i]).strip()
+        count += 1
+
+    return {"ok": True, "routing": routing, "count": count}
 
 
 def _run_excel_parse_thread(file_path, sheet_name, job_id):
@@ -2293,6 +2634,9 @@ class DesktopApi:
     IMPORTANT: Do NOT attach webview.Window instances as attributes on this class,
     as pywebview introspects public attributes and circular references hang the bridge.
     """
+
+    def ping(self):
+        return {"ok": True, "hasOutlook": HAS_WIN32COM, "hasOpenpyxl": HAS_OPENPYXL}
 
     def pick_and_parse_excel(self):
         global _CURRENT_EXCEL_PATH
@@ -2433,6 +2777,24 @@ class DesktopApi:
             Path(target).write_bytes(base64.b64decode(b64_data))
             return True
         return False
+
+    def save_batch_zip(self, zip_name, files_json):
+        if _WINDOW is None:
+            return {"ok": False, "error": "Window not ready."}
+        try:
+            result = _WINDOW.create_file_dialog(
+                _get_dialog_mode("SAVE"), save_filename=zip_name
+            )
+            if not result:
+                return {"ok": False, "cancelled": True}
+            target = result[0] if isinstance(result, (list, tuple)) else result
+            files = json.loads(files_json)
+            with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as zf:
+                for item in files:
+                    zf.writestr(item["name"], item["content"].encode("utf-8"))
+            return {"ok": True, "count": len(files)}
+        except Exception as e:
+            return {"ok": False, "error": f"ZIP export error: {e}"}
 
     def open_outlook_draft(self, to_addr, cc_addr, subject, html_body):
         if not HAS_WIN32COM:
