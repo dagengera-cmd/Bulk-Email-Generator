@@ -1444,7 +1444,10 @@ HTML_UI = r"""<!DOCTYPE html>
 
             data.forEach((row, rIdx) => {
                 let rowClass = (!retainDesign && row.isRedRow) ? "class='bg-red-row'" : "";
-                const rowHeightStyle = (retainDesign && row._rowHeightPx) ? ` style="height:${row._rowHeightPx}px;"` : "";
+                const rowStyleParts = [];
+                if (retainDesign && row._rowHeightPx) rowStyleParts.push(`height:${row._rowHeightPx}px`);
+                if (retainDesign && row._rowHidden) rowStyleParts.push('display:none');
+                const rowHeightStyle = rowStyleParts.length ? ` style="${rowStyleParts.join(';')};"` : "";
                 html += `<tr ${rowClass}${rowHeightStyle}>`;
                 columns.forEach(col => {
                     const info = cellMap[rIdx][col];
@@ -1478,7 +1481,10 @@ HTML_UI = r"""<!DOCTYPE html>
                         if (cs.fontSize) inlineStyles.push(`font-size: ${cs.fontSize}pt`);
                         if (cs.widthPx) inlineStyles.push(`width: ${cs.widthPx}px; min-width:${cs.widthPx}px`);
                         if (cs.wrap === false) inlineStyles.push('white-space: nowrap');
+                        else if (cs.wrap === true) inlineStyles.push('white-space: normal; overflow-wrap: break-word');
                         if (cs.indent) inlineStyles.push(`padding-left: ${Math.min(8, Number(cs.indent)) * 8}px`);
+                        if (cs.shrinkToFit) inlineStyles.push('font-size: smaller');
+                        if (cs.textRotation) inlineStyles.push('writing-mode: vertical-rl');
                         if (cs.borders) {
                             ['top','right','bottom','left'].forEach(side => {
                                 const b = cs.borders[side];
@@ -2162,6 +2168,12 @@ def _build_structured_regions(grid, styles_grid, raw_merges, active_sheet):
     headers = []
     seen_headers = {}
     for c_idx, h in enumerate(raw_headers):
+        # Hidden worksheet columns should remain hidden in the generated email.
+        try:
+            if styles_grid[header_row_idx][c_idx].get("columnHidden"):
+                continue
+        except Exception:
+            pass
         clean_h = str(h or "").strip()
         if clean_h != "":
             # Deduplicate identical column headers safely
@@ -2329,12 +2341,120 @@ def _build_structured_regions(grid, styles_grid, raw_merges, active_sheet):
     )
 
 
+def _com_border_style(line_style, weight):
+    """Map Excel border constants to a descriptive style understood by the HTML renderer."""
+    try:
+        ls = int(line_style)
+        wt = int(weight)
+    except Exception:
+        return None
+    if ls in (-4142, 0):
+        return None
+    if ls == -4119:
+        return "double"
+    if ls in (-4115, -4118):
+        return "dashed"
+    if ls in (-4116,):
+        return "dotted"
+    if ls in (-4117,):
+        return "dashDot"
+    if ls in (-4118,):
+        return "dashDotDot"
+    return "thick" if wt >= 4 else ("medium" if wt == 2 else "thin")
+
+
+def _read_com_effective_cell_style(cell):
+    """Read Excel's effective displayed cell appearance (including conditional formatting)."""
+    st = {}
+    try:
+        df = cell.DisplayFormat
+    except Exception:
+        df = cell
+
+    # Font: read effective properties, including explicit False values so that
+    # conditional formatting can override the base workbook style.
+    try:
+        f = df.Font
+        try: st["color"] = _ole_color_to_hex(f.Color) or "#000000"
+        except Exception: pass
+        try: st["bold"] = bool(f.Bold)
+        except Exception: pass
+        try: st["italic"] = bool(f.Italic)
+        except Exception: pass
+        try: st["underline"] = bool(f.Underline not in (0, -4142, None))
+        except Exception: pass
+        try: st["strike"] = bool(f.Strikethrough)
+        except Exception: pass
+        try: st["fontName"] = str(f.Name)
+        except Exception: pass
+        try: st["fontSize"] = float(f.Size)
+        except Exception: pass
+    except Exception:
+        pass
+
+    # Fill. PatternNone is -4142; preserve no-fill as an explicit transparent state.
+    try:
+        interior = df.Interior
+        pattern = int(interior.Pattern)
+        st["fillPattern"] = pattern
+        if pattern != -4142:
+            st["bg"] = _ole_color_to_hex(interior.Color)
+            try:
+                st["fillPatternColor"] = _ole_color_to_hex(interior.PatternColor)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    # Alignment and text layout.
+    try:
+        a = df
+        hmap = {-4131: "left", -4108: "center", -4152: "right", -4130: "justify", -4117: "distributed"}
+        vmap = {-4160: "top", -4108: "middle", -4107: "bottom", -4117: "middle"}
+        try: st["align"] = hmap.get(int(a.HorizontalAlignment), "center")
+        except Exception: pass
+        try: st["vertical"] = vmap.get(int(a.VerticalAlignment), "middle")
+        except Exception: pass
+        try: st["wrap"] = bool(a.WrapText)
+        except Exception: pass
+        try: st["shrinkToFit"] = bool(a.ShrinkToFit)
+        except Exception: pass
+        try: st["indent"] = int(a.IndentLevel or 0)
+        except Exception: pass
+        try: st["textRotation"] = int(a.Orientation or 0)
+        except Exception: pass
+    except Exception:
+        pass
+
+    # Four visible cell edges; HTML cannot represent every Excel diagonal/inside
+    # border, but these are the cell-edge borders used by email tables.
+    try:
+        border_data = {}
+        for side_name, edge in (("left", 7), ("top", 8), ("bottom", 9), ("right", 10)):
+            try:
+                b = df.Borders(edge)
+                style = _com_border_style(b.LineStyle, b.Weight)
+                if style:
+                    border_data[side_name] = {
+                        "style": style,
+                        "color": _ole_color_to_hex(b.Color) or "#000000",
+                    }
+            except Exception:
+                continue
+        st["borders"] = border_data
+    except Exception:
+        pass
+
+    try:
+        st["numberFormat"] = str(cell.NumberFormat)
+    except Exception:
+        pass
+    return st
+
+
 def _enhance_styles_with_com(file_path, sheet_name, styles_grid, max_r, max_c):
-    """
-    Optional fast DisplayFormat pass via Excel COM for worksheets that contain
-    conditional formatting rules. Safely skipped if COM is unavailable or errors out.
-    """
-    if not HAS_WIN32COM or (max_r * max_c) > 1500:
+    """Use Excel itself to resolve effective formatting for every cell in the used range."""
+    if not HAS_WIN32COM:
         return False
     excel = None
     wb = None
@@ -2347,52 +2467,40 @@ def _enhance_styles_with_com(file_path, sheet_name, styles_grid, max_r, max_c):
             excel.ScreenUpdating = False
             excel.EnableEvents = False
             try:
-                excel.AutomationSecurity = 3  # msoAutomationSecurityForceDisable
+                excel.AutomationSecurity = 3
+                excel.AskToUpdateLinks = False
+                excel.Calculation = -4105  # xlCalculationAutomatic: calculate CF before DisplayFormat
             except Exception:
                 pass
             wb = excel.Workbooks.Open(
-                os.path.abspath(file_path),
-                UpdateLinks=0,
-                ReadOnly=True,
+                os.path.abspath(file_path), UpdateLinks=0, ReadOnly=True,
                 IgnoreReadOnlyRecommended=True,
             )
             ws = wb.Worksheets(sheet_name)
+            try:
+                excel.CalculateFull()
+            except Exception:
+                pass
+
+            # Worksheet dimensions are stored per source row/column; the renderer
+            # uses the per-cell values after structured-region extraction.
             for r in range(1, max_r + 1):
                 for c in range(1, max_c + 1):
                     cell = ws.Cells(r, c)
-                    df = cell.DisplayFormat
                     st = styles_grid[r - 1][c - 1]
+                    effective = _read_com_effective_cell_style(cell)
+                    st.update(effective)
                     try:
-                        # xlPatternNone = -4142
-                        if df.Interior.Pattern != -4142:
-                            bg = _ole_color_to_hex(df.Interior.Color)
-                            if bg:
-                                st["bg"] = bg
+                        st["widthPx"] = max(1, round(float(ws.Columns(c).Width) * 96 / 72))
                     except Exception:
                         pass
                     try:
-                        fg = _ole_color_to_hex(df.Font.Color)
-                        if fg:
-                            st["color"] = fg
-                        st["bold"] = bool(df.Font.Bold)
-                        st["italic"] = bool(df.Font.Italic)
-                        try:
-                            st["fontName"] = str(df.Font.Name)
-                            st["fontSize"] = float(df.Font.Size)
-                        except Exception:
-                            pass
-                        try:
-                            for side_name, edge in (("left", 7), ("top", 8), ("bottom", 9), ("right", 10)):
-                                border = df.Borders(edge)
-                                line_style = int(border.LineStyle)
-                                if line_style not in (-4142, 0):
-                                    weight = int(border.Weight)
-                                    css_style = "double" if line_style == -4119 else ("dashed" if line_style in ( -4115, -4118) else "solid")
-                                    width_style = "thick" if weight >= 4 else ("medium" if weight == 2 else "thin")
-                                    edge_color = _ole_color_to_hex(border.Color) or "#000000"
-                                    st.setdefault("borders", {})[side_name] = {"style": width_style if css_style == "solid" else css_style, "color": edge_color}
-                        except Exception:
-                            pass
+                        st["rowHeightPx"] = max(1, round(float(ws.Rows(r).RowHeight) * 96 / 72))
+                        st["rowHidden"] = bool(ws.Rows(r).Hidden)
+                    except Exception:
+                        pass
+                    try:
+                        st["columnHidden"] = bool(ws.Columns(c).Hidden)
                     except Exception:
                         pass
             return True
@@ -2471,7 +2579,7 @@ def _parse_with_com_only(file_path, sheet_name=None):
                         pass
                     row_vals.append(_format_cell_value(v, number_format))
                     st = {}
-                    if max_r * max_c <= 1500:
+                    if max_r * max_c <= 10000:
                         if cell is None:
                             cell = ws.Cells(start_r + r_off, start_c + c_off)
                         try:
@@ -2489,18 +2597,11 @@ def _parse_with_com_only(file_path, sheet_name=None):
                         except Exception:
                             pass
                         try:
-                            df = cell.DisplayFormat
-                            if df.Interior.Pattern != -4142:
-                                bg = _ole_color_to_hex(df.Interior.Color)
-                                if bg:
-                                    st["bg"] = bg
-                            fg = _ole_color_to_hex(df.Font.Color)
-                            if fg:
-                                st["color"] = fg
-                            if df.Font.Bold:
-                                st["bold"] = True
-                            if df.Font.Italic:
-                                st["italic"] = True
+                            st.update(_read_com_effective_cell_style(cell))
+                            st["widthPx"] = max(1, round(float(ws.Columns(start_c + c_off).Width) * 96 / 72))
+                            st["rowHeightPx"] = max(1, round(float(ws.Rows(start_r + r_off).RowHeight) * 96 / 72))
+                            st["rowHidden"] = bool(ws.Rows(start_r + r_off).Hidden)
+                            st["columnHidden"] = bool(ws.Columns(start_c + c_off).Hidden)
                         except Exception:
                             pass
                     row_styles.append(st)
@@ -2607,10 +2708,10 @@ def parse_excel_file_smart(file_path, sheet_name=None):
         except Exception:
             pass
 
-    engine_used = "openpyxl + Theme Colors"
-    if has_cf and HAS_WIN32COM and (max_r * max_c) <= 1500:
+    engine_used = "openpyxl fallback (conditional formatting may be incomplete)"
+    if HAS_WIN32COM:
         if _enhance_styles_with_com(file_path, active_sheet, styles_grid, max_r, max_c):
-            engine_used = "Excel DisplayFormat"
+            engine_used = "Microsoft Excel COM effective formatting"
 
     (
         table_data,
