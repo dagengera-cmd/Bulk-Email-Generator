@@ -1992,8 +1992,64 @@ def _ole_color_to_hex(ole_val):
         return None
 
 
+def _percent_tokens_in_number_format(number_format):
+    """
+    Identify Excel percentage tokens without mistaking literal percent signs
+    (for example 0\\% or 0"%") for Excel's percentage-scaling operator.
+
+    Excel scales a value by 100 only when % is an unescaped, unquoted format
+    token. Escaped/quoted percent signs are displayed literally.
+    """
+    fmt = str(number_format or "")
+    has_percent = False
+    scales_percent = False
+    in_quotes = False
+    i = 0
+
+    while i < len(fmt):
+        ch = fmt[i]
+
+        if ch == '"':
+            # Excel escapes a quote inside a quoted literal by doubling it.
+            if in_quotes and i + 1 < len(fmt) and fmt[i + 1] == '"':
+                i += 2
+                continue
+            in_quotes = not in_quotes
+            i += 1
+            continue
+
+        if ch == "\\":
+            # Backslash escapes the next character; it is a literal if '%'.
+            if i + 1 < len(fmt) and fmt[i + 1] == "%":
+                has_percent = True
+            i += 2
+            continue
+
+        if ch in ("_", "*"):
+            # Excel spacing/fill directives consume the following character.
+            i += 2
+            continue
+
+        if ch == "[" and not in_quotes:
+            # Conditions, colors and locale directives are not format tokens.
+            end = fmt.find("]", i + 1)
+            if end != -1:
+                i = end + 1
+                continue
+
+        if ch == "%" and not in_quotes:
+            has_percent = True
+            scales_percent = True
+        elif ch == "%" and in_quotes:
+            has_percent = True
+
+        i += 1
+
+    return has_percent, scales_percent
+
+
 def _format_cell_value(val, number_format=""):
-    """Format Excel cell values cleanly for display in the HTML email table."""
+    """Format Excel cell values cleanly, respecting scaled and literal % formats."""
     if val is None:
         return ""
     if isinstance(val, datetime.datetime):
@@ -2005,8 +2061,11 @@ def _format_cell_value(val, number_format=""):
     if isinstance(val, bool):
         return "TRUE" if val else "FALSE"
     if isinstance(val, (int, float)):
-        if "%" in str(number_format or ""):
-            pct = val * 100.0
+        has_percent, scales_percent = _percent_tokens_in_number_format(number_format)
+        if has_percent:
+            # A real Excel % token scales 0.63 to 63%; a quoted/escaped %
+            # merely appends a percent sign to the stored value (e.g. 63 -> 63%).
+            pct = val * 100.0 if scales_percent else val
             return f"{int(round(pct))}%" if abs(pct - round(pct)) < 1e-6 else f"{pct:.1f}%"
         if isinstance(val, float):
             if abs(val - round(val)) < 1e-9:
@@ -2397,10 +2456,18 @@ def _parse_with_com_only(file_path, sheet_name=None):
                 src_row = raw_vals[r_off] if r_off < len(raw_vals) else ()
                 for c_off in range(max_c):
                     v = src_row[c_off] if c_off < len(src_row) else ""
-                    row_vals.append(_format_cell_value(v))
+                    cell = None
+                    number_format = ""
+                    try:
+                        cell = ws.Cells(start_r + r_off, start_c + c_off)
+                        number_format = cell.NumberFormat
+                    except Exception:
+                        pass
+                    row_vals.append(_format_cell_value(v, number_format))
                     st = {}
                     if max_r * max_c <= 1500:
-                        cell = ws.Cells(start_r + r_off, start_c + c_off)
+                        if cell is None:
+                            cell = ws.Cells(start_r + r_off, start_c + c_off)
                         try:
                             if cell.MergeCells:
                                 ma = cell.MergeArea
